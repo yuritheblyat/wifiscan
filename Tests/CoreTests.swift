@@ -39,6 +39,8 @@ func order(_ nets: [BSS]) -> String { nets.map { $0.ssid }.joined() }
         testSorting()
         testValueMaps()
         testQBSS()
+        testBeaconIEs()
+        testRisks()
         testSurvey()
         testGradients()
         testBars()
@@ -46,6 +48,7 @@ func order(_ nets: [BSS]) -> String { nets.map { $0.ssid }.joined() }
         testSanitize()
         testDaemonDir()
         testNetworkJSON()
+        testDetail()
         testAnsi()
         testReport()
         testCSI()
@@ -106,6 +109,65 @@ func order(_ nets: [BSS]) -> String { nets.map { $0.ssid }.joined() }
            "2.4 GHz ch1 HT40 → control + secondary above (2402–2442) or below (2382–2422), half each")
         eq(mk("x", -50, 1, .ghz24, 40).energySpans.map { $0.share }.reduce(0, +), 1, "HT40 shares sum to 1")
 
+        // Exact HT40+ / HT40- from HT Operation IE (secondaryOffset +1 / -1).
+        var htPlus = mk("hp", -50, 1, .ghz24, 40)
+        htPlus.beacon = BeaconInfo(secondaryOffset: 1)
+        ok(htPlus.freqSpan.lo == 2402 && htPlus.freqSpan.hi == 2442, "HT40+ exact freqSpan")
+        eq(spans(htPlus), [[2402, 2442, 1]], "HT40+ exact energySpan share 1")
+        eq(htPlus.channelLabel, "1+", "HT40+ channelLabel")
+        var htMinus = mk("hm", -50, 11, .ghz24, 40)
+        htMinus.beacon = BeaconInfo(secondaryOffset: -1)
+        ok(htMinus.freqSpan.lo == 2432 && htMinus.freqSpan.hi == 2472, "HT40- exact freqSpan")
+        eq(spans(htMinus), [[2432, 2472, 1]], "HT40- exact energySpan share 1")
+        eq(htMinus.channelLabel, "11-", "HT40- channelLabel")
+        var htNone = mk("hn", -50, 6, .ghz24, 40)
+        htNone.beacon = BeaconInfo(secondaryOffset: 0)
+        eq(htNone.channelLabel, "6", "HT40 secondaryOffset 0 → plain channel")
+        eq(mk("x", -50, 6, .ghz24, 20).channelLabel, "6", "20 MHz → plain channel")
+        eq(mk("x", -50, 36, .ghz5, 80).channelLabel, "36", "5 GHz → plain channel")
+
+        // Enriched metadata accessors: effectiveCountry, stationCount, maxStreams, centerFreqMHz, wifiGen*.
+        var rich = mk("r", -45, 36, .ghz5, 80)
+        eq(rich.effectiveCountry, nil, "no country by default")
+        eq(rich.stationCount, nil, "no stationCount by default")
+        eq(rich.maxStreams, nil, "no maxStreams by default")
+        eq(rich.centerFreqMHz, 5180, "centerFreqMHz delegates to Band.centerFreq")
+        rich.country = "GB"
+        eq(rich.effectiveCountry, "GB", "falls back to CWNetwork country")
+        rich.beacon = BeaconInfo(stationCount: 12, country: "US", wifiGen: 7, maxStreams: 4)
+        eq(rich.effectiveCountry, "US", "beacon IE country takes priority")
+        eq(rich.stationCount, 12, "stationCount from beacon")
+        eq(rich.maxStreams, 4, "maxStreams from beacon")
+        eq(rich.wifiGenRank, 7, "wifiGenRank from beacon")
+        eq(rich.wifiGenShort, "7", "wifiGenShort 7")
+        eq(rich.wifiGenLong, "Wi-Fi 7 (802.11be)", "wifiGenLong 7")
+
+        // wifiGen fallback via phyModes across every generation + 6E distinction.
+        func genOf(_ modes: [String]?, band: Band = .ghz5) -> (Int, String, String) {
+            var b = mk("g", -50, 36, band)
+            b.phyModes = modes
+            return (b.wifiGenRank, b.wifiGenShort, b.wifiGenLong)
+        }
+        ok(genOf(nil) == (0, "—", "—"), "nil phyModes → unknown")
+        ok(genOf(["other"]) == (0, "—", "—"), "unrecognized phyModes → unknown")
+        ok(genOf(["11be"]) == (7, "7", "Wi-Fi 7 (802.11be)"), "11be")
+        ok(genOf(["11ax"], band: .ghz5) == (6, "6", "Wi-Fi 6 (802.11ax)"), "11ax on 5 GHz → Wi-Fi 6")
+        ok(genOf(["11ax"], band: .ghz6) == (6, "6E", "Wi-Fi 6E (802.11ax)"), "11ax on 6 GHz → Wi-Fi 6E")
+        ok(genOf(["11ac"]) == (5, "5", "Wi-Fi 5 (802.11ac)"), "11ac")
+        ok(genOf(["11n"]) == (4, "4", "Wi-Fi 4 (802.11n)"), "11n")
+        ok(genOf(["11g"]) == (3, "11g", "802.11g"), "11g")
+        ok(genOf(["11a"]) == (2, "11a", "802.11a"), "11a")
+        ok(genOf(["11b"]) == (1, "11b", "802.11b"), "11b")
+
+        // LinkInfo & BeaconInfo Codable + Equatable.
+        let emptyLink = LinkInfo()
+        eq(emptyLink, LinkInfo(), "LinkInfo default equality")
+        let fullLink = LinkInfo(txRateMbps: 866.7, txPowerMW: 25, rssi: -45, noise: -92,
+                                channel: 36, band: .ghz5, widthMHz: 80, phyMode: "11ax",
+                                countryCode: "US", hardwareAddress: "aa:bb:cc:dd:ee:ff")
+        let linkBack = try! JSONDecoder().decode(LinkInfo.self, from: try! JSONEncoder().encode(fullLink))
+        eq(linkBack, fullLink, "LinkInfo round-trips through JSON")
+
         // Codable: the scan helper ships BSS values back over JSON verbatim, so every
         // stored field must survive the trip (band as its raw Int, optional airtime).
         let wire = mk("Café 你好", -61, 100, .ghz5, 160, noise: -92, sec: "WPA2/3", hidden: true, util: 0.42)
@@ -116,7 +178,7 @@ func order(_ nets: [BSS]) -> String { nets.map { $0.ssid }.joined() }
            && back.hidden && back.utilization == 0.42, "BSS round-trips through JSON")
         let noUtil = try! JSONDecoder().decode(BSS.self, from: Data(
             #"{"ssid":"x","rssi":-50,"noise":0,"channel":1,"band":1,"widthMHz":20,"security":"Open","hidden":false}"#.utf8))
-        ok(noUtil.utilization == nil && noUtil.band == .ghz24, "BSS decodes with utilization absent")
+        ok(noUtil.utilization == nil && noUtil.band == .ghz24 && noUtil.beacon == nil, "BSS decodes with optional fields absent")
     }
 
     // MARK: Band
@@ -350,6 +412,28 @@ func order(_ nets: [BSS]) -> String { nets.map { $0.ssid }.joined() }
         ok(netBefore(mk("x", -40, 1, .ghz24, util: 0.3), mk("y", -50, 1, .ghz24, util: 0.3), by: .util),
            "equal load → stronger rssi first")
 
+        // gen: Wi-Fi generation rank desc, tie by rssi.
+        var g4 = mk("a", -50, 1, .ghz24); g4.beacon = BeaconInfo(wifiGen: 4)
+        var g7 = mk("b", -60, 36, .ghz5); g7.beacon = BeaconInfo(wifiGen: 7)
+        let g0 = mk("c", -40, 1, .ghz24)
+        eq(order(sortNets([g4, g7, g0], by: .gen, ascending: false)), "bac", "gen desc: 7 > 4 > unknown")
+
+        // stations: QBSS station count desc, unknown (-1) last.
+        var s5 = mk("a", -50, 1, .ghz24); s5.beacon = BeaconInfo(stationCount: 5)
+        var s12 = mk("b", -60, 1, .ghz24); s12.beacon = BeaconInfo(stationCount: 12)
+        let sNil = mk("c", -40, 1, .ghz24)
+        eq(order(sortNets([s5, s12, sNil], by: .stations, ascending: false)), "bac", "stations desc, unknown last")
+        ok(netBefore(s5, sNil, by: .stations), "known stations sorts before unknown")
+        ok(!netBefore(sNil, s5, by: .stations), "unknown stations sorts after known")
+
+        // risk: passive risk score desc, unassessed (-1) last.
+        var rLow = mk("a", -50, 1, .ghz24); rLow.risk = RiskReport(score: 10, level: "LOW", grade: "B", maxSeverity: .low, findings: [])
+        var rCrit = mk("b", -60, 1, .ghz24); rCrit.risk = RiskReport(score: 80, level: "CRIT", grade: "F", maxSeverity: .critical, findings: [])
+        let rNil = mk("c", -40, 1, .ghz24)
+        eq(order(sortNets([rLow, rCrit, rNil], by: .risk, ascending: false)), "bac", "risk desc, unknown last")
+        ok(netBefore(rLow, rNil, by: .risk), "assessed risk sorts before nil")
+        ok(!netBefore(rNil, rLow, by: .risk), "nil risk sorts after assessed")
+
         // Total order: rows that tie on the key AND on name + signal (a mesh, a dual-band
         // AP) kept the scan's arbitrary order, so --json reordered them between runs.
         // Every remaining field now breaks the tie: input order must never show.
@@ -359,7 +443,7 @@ func order(_ nets: [BSS]) -> String { nets.map { $0.ssid }.joined() }
         func sig(_ ns: [BSS]) -> String {
             ns.map { "\($0.channel)/\($0.band.rawValue)/\($0.widthMHz)/\($0.security)/\($0.noise)" }.joined(separator: " ")
         }
-        for key in [SortKey.power, .snr, .channel, .name, .band, .width, .security, .util] {
+        for key in [SortKey.power, .snr, .channel, .name, .band, .width, .security, .util, .gen, .stations, .risk] {
             for asc in [false, true] {
                 eq(sig(sortNets(twins, by: key, ascending: asc)),
                    sig(sortNets(Array(twins.reversed()), by: key, ascending: asc)),
@@ -395,6 +479,9 @@ func order(_ nets: [BSS]) -> String { nets.map { $0.ssid }.joined() }
         eq(SortKey.width.label, "Width", "sortkey width label")
         eq(SortKey.security.label, "Security", "sortkey security label")
         eq(SortKey.util.label, "Load", "sortkey util label")
+        eq(SortKey.gen.label, "Gen", "sortkey gen label")
+        eq(SortKey.stations.label, "Sta", "sortkey stations label")
+        eq(SortKey.risk.label, "Risk", "sortkey risk label")
     }
 
     // MARK: CoreWLAN value maps
@@ -406,6 +493,23 @@ func order(_ nets: [BSS]) -> String { nets.map { $0.ssid }.joined() }
         eq(widthCodeToMHz(4), 160, "width 4→160")
         eq(widthCodeToMHz(5), 320, "width 5→320 (WiFi 7)")
         eq(widthCodeToMHz(9), 0, "width unknown→0")
+
+        eq(phyModeCodeToLabel(1), "11a", "phy 1→11a")
+        eq(phyModeCodeToLabel(2), "11b", "phy 2→11b")
+        eq(phyModeCodeToLabel(3), "11g", "phy 3→11g")
+        eq(phyModeCodeToLabel(4), "11n", "phy 4→11n")
+        eq(phyModeCodeToLabel(5), "11ac", "phy 5→11ac")
+        eq(phyModeCodeToLabel(6), "11ax", "phy 6→11ax")
+        eq(phyModeCodeToLabel(7), "11be", "phy 7→11be")
+        eq(phyModeCodeToLabel(0), nil, "phy 0→nil")
+
+        eq(mcsMapStreams(0xFFFF), 0, "all 0b11 → 0 streams")
+        eq(mcsMapStreams(0xFFFC), 1, "1 stream supported")
+        eq(mcsMapStreams(0xFFF0), 2, "2 streams supported")
+        eq(mcsMapStreams(0x0000), 8, "8 streams supported")
+
+        eq(formatRateMbps(54.0), "54 Mbps", "whole rate omits decimal")
+        eq(formatRateMbps(5.5), "5.5 Mbps", "fractional rate keeps .1f")
 
         eq(signalColorCode(-40), 46, "rssi -40 bright green")
         eq(signalColorCode(-50), 46, "rssi -50 boundary")
@@ -430,6 +534,385 @@ func order(_ nets: [BSS]) -> String { nets.map { $0.ssid }.joined() }
         // A short id-11 element is skipped, but a later well-formed one still counts.
         ok(qbssUtilization(Data([11, 2, 1, 2, 11, 5, 0, 0, 255, 0, 0])) == 1.0,
            "well-formed QBSS parsed after a short one")
+    }
+
+    // MARK: Full 802.11 Information Element parser
+
+    static func testBeaconIEs() {
+        func ie(_ id: UInt8, _ body: [UInt8]) -> [UInt8] { [id, UInt8(body.count)] + body }
+
+        // Empty / malformed streams.
+        eq(parseBeaconIEs(nil), nil, "nil → nil")
+        eq(parseBeaconIEs(Data()), nil, "empty → nil")
+        eq(parseBeaconIEs(Data([11])), nil, "1 byte → nil")
+        eq(parseBeaconIEs(Data([11, 5, 1, 2])), nil, "truncated first IE → nil")
+
+        // Valid IE followed by a truncated trailing IE still preserves the valid IE.
+        let partial = parseBeaconIEs(Data(ie(7, [85, 83, 32]) + [11, 9, 1]))
+        eq(partial?.country, "US", "valid IE kept before truncated trailer")
+        eq(partial?.ieCount, 1, "only complete IEs counted")
+
+        // Supported & Extended Supported Rates (ignore 0 and BSS membership selectors > 108).
+        let rates = parseBeaconIEs(Data(ie(1, [0x00, 0x82, 0x0B, 0xFF]) + ie(50, [0x6C])))!
+        eq(rates.maxLegacyRateMbps, 54.0, "max legacy rate 54 Mbps")
+
+        // Country IE edge cases (short, non-alpha byte 0, non-alpha byte 1, valid).
+        eq(parseBeaconIEs(Data(ie(7, [85])))?.country, nil, "1-byte country → nil")
+        eq(parseBeaconIEs(Data(ie(7, [49, 83])))?.country, nil, "digit in byte 0 → nil")
+        eq(parseBeaconIEs(Data(ie(7, [85, 49])))?.country, nil, "digit in byte 1 → nil")
+        eq(parseBeaconIEs(Data(ie(7, [71, 66, 32])))?.country, "GB", "valid GB country")
+
+        // QBSS Load: 3-byte (no admission cap) vs 5-byte (full).
+        let qbss3 = parseBeaconIEs(Data(ie(11, [3, 0, 51])))!
+        eq(qbss3.stationCount, 3, "3-byte QBSS stationCount")
+        eq(qbss3.admissionCapacity, nil, "3-byte QBSS has no admissionCapacity")
+        let qbss5 = parseBeaconIEs(Data(ie(11, [14, 0, 128, 0x10, 0x27])))!
+        eq(qbss5.stationCount, 14, "5-byte QBSS stationCount")
+        eq(qbss5.admissionCapacity, 10000, "5-byte QBSS admissionCapacity")
+
+        // HT Capabilities (45) & HT Operation (61).
+        eq(parseBeaconIEs(Data(ie(45, [0, 0])))?.wifiGen, 4, "short HT cap still marks Wi-Fi 4")
+        eq(parseBeaconIEs(Data(ie(45, [0, 0, 0, 0, 0, 0, 0])))?.maxStreams, nil, "all-zero HT MCS → nil streams")
+        eq(parseBeaconIEs(Data(ie(45, [0, 0, 0, 0xFF, 0xFF, 0, 0])))?.maxStreams, 2, "HT cap 2 streams")
+        eq(parseBeaconIEs(Data(ie(61, [6])))?.secondaryOffset, nil, "short HT op → nil offset")
+        eq(parseBeaconIEs(Data(ie(61, [6, 0])))?.secondaryOffset, 0, "HT op 0 → none")
+        eq(parseBeaconIEs(Data(ie(61, [6, 1])))?.secondaryOffset, 1, "HT op 1 → above")
+        eq(parseBeaconIEs(Data(ie(61, [6, 2])))?.secondaryOffset, nil, "HT op 2 (reserved) → ignored")
+        eq(parseBeaconIEs(Data(ie(61, [6, 3])))?.secondaryOffset, -1, "HT op 3 → below")
+
+        // RSN (48): error/truncation paths + ciphers, AKMs, vendor suite, unknown IEEE suite, PMF modes.
+        eq(parseBeaconIEs(Data(ie(48, [1, 0, 0])))?.pmf, nil, "RSN len<8 ignored")
+        eq(parseBeaconIEs(Data(ie(48, [2, 0, 0, 15, 172, 4, 0, 0])))?.ciphers, [], "RSN version != 1 ignored")
+        eq(parseBeaconIEs(Data(ie(48, [1, 0, 0, 15, 172, 4, 5, 0])))?.akms, [], "RSN truncated pairwise list")
+        eq(parseBeaconIEs(Data(ie(48, [1, 0, 0, 15, 172, 4, 0, 0])))?.akms, [], "RSN ends after pairwise count")
+        eq(parseBeaconIEs(Data(ie(48, [1, 0, 0, 15, 172, 4, 0, 0, 3, 0])))?.pmf, nil, "RSN truncated AKM list")
+        eq(parseBeaconIEs(Data(ie(48, [1, 0, 0, 15, 172, 4, 0, 0, 0, 0])))?.pmf, nil, "RSN ends before caps")
+        func rsnCaps(_ capsLo: UInt8) -> BeaconInfo {
+            let body: [UInt8] = [
+                1, 0,                     // version 1
+                0x00, 0x0F, 0xAC, 4,      // group: CCMP-128
+                3, 0,                     // 3 pairwise ciphers (incl. dup, unknown IEEE, vendor OUI)
+                0x00, 0x0F, 0xAC, 4,      // CCMP-128 (dup)
+                0x00, 0x0F, 0xAC, 99,     // unknown IEEE suite
+                0x00, 0x50, 0xF2, 2,      // vendor OUI suite
+                2, 0,                     // 2 AKMs
+                0x00, 0x0F, 0xAC, 8,      // SAE
+                0x00, 0x0F, 0xAC, 2,      // PSK
+                capsLo, 0x00,             // RSN capabilities
+            ]
+            return parseBeaconIEs(Data(ie(48, body)))!
+        }
+        let rsnReq = rsnCaps(0xC0)
+        eq(rsnReq.ciphers, ["CCMP-128", "00:0f:ac:99", "00:50:f2:2"], "RSN ciphers deduped & decoded")
+        eq(rsnReq.akms, ["SAE", "PSK"], "RSN AKMs decoded")
+        eq(rsnReq.pmf, "required", "MFPR=1 → PMF required")
+        eq(rsnCaps(0x80).pmf, "capable", "MFPC=1, MFPR=0 → PMF capable")
+        eq(rsnCaps(0x00).pmf, "disabled", "MFPC=0, MFPR=0 → PMF disabled")
+
+        // Roaming amendments (54 = 11r, 70 = 11k, 127 = 11v).
+        eq(parseBeaconIEs(Data(ie(127, [0, 0])))?.amendments, [], "short ext cap → no 11v")
+        eq(parseBeaconIEs(Data(ie(127, [0, 0, 0])))?.amendments, [], "bit 19 clear → no 11v")
+        let roam = parseBeaconIEs(Data(ie(54, [0, 0, 0]) + ie(70, [0]) + ie(127, [0, 0, 0x08])))!
+        eq(roam.amendments, ["11r", "11k", "11v"], "11r + 11k + 11v parsed")
+
+        // Cisco CCX AP Name (133).
+        let pad10 = Array(repeating: UInt8(0), count: 10)
+        eq(parseBeaconIEs(Data(ie(133, [0, 0])))?.apName, nil, "short IE 133 → nil")
+        eq(parseBeaconIEs(Data(ie(133, pad10 + [0x01] + Array(repeating: 0, count: 15))))?.apName, nil,
+           "non-printable AP name → nil")
+        eq(parseBeaconIEs(Data(ie(133, pad10 + [0x20, 0x20, 0] + Array(repeating: 0, count: 13))))?.apName, nil,
+           "whitespace-only AP name → nil")
+        eq(parseBeaconIEs(Data(ie(133, pad10 + Array("AP-Floor2".utf8) + Array(repeating: 0, count: 7))))?.apName,
+           "AP-Floor2", "null-terminated Cisco AP name")
+        eq(parseBeaconIEs(Data(ie(133, pad10 + Array("0123456789ABCDEF".utf8))))?.apName,
+           "0123456789ABCDEF", "full 16-char Cisco AP name")
+
+        // VHT Cap (191) & VHT Op (192).
+        eq(parseBeaconIEs(Data(ie(191, [0, 0])))?.wifiGen, 5, "short VHT cap → Wi-Fi 5")
+        eq(parseBeaconIEs(Data(ie(191, [0, 0, 0, 0, 0xFF, 0xFF])))?.maxStreams, nil, "empty VHT MCS → nil")
+        eq(parseBeaconIEs(Data(ie(191, [0, 0, 0, 0, 0x00, 0xFF])))?.maxStreams, 4, "VHT cap 4 streams")
+        eq(parseBeaconIEs(Data(ie(192, [1, 42, 0])))?.wifiGen, 5, "VHT op → Wi-Fi 5")
+
+        // Vendor Specific (221): short, 3-byte WFA, WPA1, WMM, WPS, unknown WFA subtype, known Apple, unknown OUI.
+        let vend = parseBeaconIEs(Data(
+            ie(221, [0, 1]) +
+            ie(221, [0x00, 0x50, 0xF2]) +
+            ie(221, [0x00, 0x50, 0xF2, 0x01]) +
+            ie(221, [0x00, 0x50, 0xF2, 0x02]) +
+            ie(221, [0x00, 0x50, 0xF2, 0x04]) +
+            ie(221, [0x00, 0x50, 0xF2, 0x09]) +
+            ie(221, [0x00, 0x17, 0xF2, 0x00]) +
+            ie(221, [0xAA, 0xBB, 0xCC, 0x00])
+        ))!
+        eq(vend.wpa1, true, "WPA1 vendor IE detected")
+        eq(vend.wps, WPSInfo(), "empty WPS payload yields default WPSInfo")
+        eq(vend.amendments, ["WMM", "WPS"], "WMM and WPS extracted from 00:50:f2 vendor IEs")
+        eq(vend.vendors, ["Microsoft/WFA", "Apple", "aa:bb:cc"], "vendors mapped & deduped")
+        eq(vend.ieIDs, ["221"], "duplicate IE IDs deduped")
+
+        // WPS TLV decoding (IE 221 00:50:F2:04): full attributes, edge lengths, whitespace strings, unknown & truncated TLVs.
+        func tlv(_ attr: UInt16, _ body: [UInt8]) -> [UInt8] {
+            [UInt8(attr >> 8), UInt8(attr & 0xFF), UInt8(body.count >> 8), UInt8(body.count & 0xFF)] + body
+        }
+        let wpsFullBody: [UInt8] = [0x00, 0x50, 0xF2, 0x04]
+            + tlv(0x104A, [0x10])                       // Version (unknown → default: break)
+            + tlv(0x1044, [0x02])                       // State: configured
+            + tlv(0x1057, [0x00])                       // AP Setup Locked: unlocked
+            + tlv(0x1008, [0x01, 0x8C])                 // Config methods: PIN + PBC
+            + tlv(0x1021, Array("Netgear".utf8))        // Manufacturer
+            + tlv(0x1023, Array("R7000".utf8))          // Model Name
+            + tlv(0x1024, Array("v2".utf8))             // Model Number
+            + tlv(0x1011, Array("LivingRoom".utf8))     // Device Name
+            + [0x10, 0x21, 0x00, 0x05, 0x41]            // Truncated trailing TLV → breaks safely
+        let wpsFull = parseBeaconIEs(Data(ie(221, wpsFullBody)))!.wps!
+        eq(wpsFull.configured, true, "WPS state 2 → configured")
+        eq(wpsFull.locked, false, "WPS lock 0 → unlocked")
+        ok(wpsFull.pinEnabled && wpsFull.pbcEnabled, "WPS PIN & PBC decoded")
+        eq(wpsFull.manufacturer, "Netgear", "WPS manufacturer")
+        eq(wpsFull.modelName, "R7000", "WPS modelName")
+        eq(wpsFull.modelNumber, "v2", "WPS modelNumber")
+        eq(wpsFull.deviceName, "LivingRoom", "WPS deviceName")
+
+        let wpsEdgeBody: [UInt8] = [0x00, 0x50, 0xF2, 0x04]
+            + tlv(0x1044, [])                           // 0-len state → ignored
+            + tlv(0x1044, [0x01])                       // State 1 → unconfigured
+            + tlv(0x1057, [])                           // 0-len locked → ignored
+            + tlv(0x1057, [0x01])                       // Locked 1 → locked
+            + tlv(0x1008, [0x00])                       // 1-len config methods → ignored
+            + tlv(0x1008, [0x00, 0x00])                 // Neither PIN nor PBC
+            + tlv(0x1021, [])                           // 0-len string → nil
+            + tlv(0x1023, Array("   ".utf8))            // Whitespace string → nil
+            + tlv(0x1024, [])                           // 0-len modelNumber → nil
+            + tlv(0x1011, [])                           // 0-len deviceName → nil
+        let wpsEdge = parseBeaconIEs(Data(ie(221, wpsEdgeBody)))!.wps!
+        eq(wpsEdge.configured, false, "WPS state 1 → unconfigured")
+        eq(wpsEdge.locked, true, "WPS lock 1 → locked")
+        ok(!wpsEdge.pinEnabled && !wpsEdge.pbcEnabled, "WPS 0x0000 → no PIN/PBC")
+        ok(wpsEdge.manufacturer == nil && wpsEdge.modelName == nil
+           && wpsEdge.modelNumber == nil && wpsEdge.deviceName == nil, "empty/blank WPS strings → nil")
+
+        // Extension IEs (255): empty ext, HE Cap (35), HE Op (36), EHT Op/MLO/Cap (106/107/108), unknown ext.
+        eq(parseBeaconIEs(Data(ie(255, [])))?.ieIDs, ["255"], "0-length IE 255 handled cleanly")
+        eq(parseBeaconIEs(Data(ie(255, [35, 0])))?.wifiGen, 6, "short HE cap → Wi-Fi 6")
+        eq(parseBeaconIEs(Data(ie(255, [35] + Array(repeating: 0, count: 17) + [0xFF, 0xFF])))?.maxStreams, nil,
+           "empty HE MCS → nil")
+        let heFull = parseBeaconIEs(Data(
+            ie(255, [35] + Array(repeating: 0, count: 17) + [0xF0, 0xFF]) +
+            ie(255, [36, 0]) +
+            ie(255, [36, 0, 0, 0, 0x85]) +
+            ie(255, [36, 0, 0, 0, 0x00]) +
+            ie(255, [36, 0, 0, 0, 0x2A]) +
+            ie(255, [99, 0])
+        ))!
+        eq(heFull.wifiGen, 6, "HE → Wi-Fi 6")
+        eq(heFull.maxStreams, 2, "HE cap 2 streams")
+        eq(heFull.bssColor, 42, "HE op BSS color 42 (disabled/0 ignored)")
+        eq(heFull.ieIDs, ["255:35", "255:36", "255:99"], "extension IE tags formatted as 255:<ext>")
+
+        let eht = parseBeaconIEs(Data(ie(255, [106, 0]) + ie(255, [107, 0]) + ie(255, [108, 0])))!
+        eq(eht.wifiGen, 7, "EHT → Wi-Fi 7")
+        eq(eht.amendments, ["MLO"], "Multi-Link IE → MLO amendment")
+    }
+
+    // MARK: Passive Risk & Anomaly Engine (Whitehat / Security mode)
+
+    static func testRisks() {
+        let was = Ansi.enabled
+        defer { Ansi.enabled = was }
+        Ansi.enabled = false
+
+        // RiskSeverity ordering, labels & colors.
+        let sevs: [RiskSeverity] = [.info, .low, .medium, .high, .critical]
+        ok(RiskSeverity.info < .low && .low < .medium && .medium < .high && .high < .critical, "severity ordering")
+        eq(sevs.map(\.label), ["INFO", "LOW", "MED", "HIGH", "CRIT"], "severity labels")
+        eq(sevs.map(\.colorCode), [244, 75, 226, 208, 196], "severity color codes")
+
+        // RiskReport.hasEvilTwin across EVIL-TWIN-*, SSID-LOOKALIKE, other, and empty.
+        let fET = RiskFinding(severity: .critical, code: "EVIL-TWIN-SEC", title: "t", detail: "d")
+        let fLA = RiskFinding(severity: .high, code: "SSID-LOOKALIKE", title: "t", detail: "d")
+        let fOther = RiskFinding(severity: .medium, code: "NO-PMF", title: "t", detail: "d")
+        ok(RiskReport(score: 50, level: "CRIT", grade: "D", maxSeverity: .critical, findings: [fET]).hasEvilTwin,
+           "EVIL-TWIN-* triggers hasEvilTwin")
+        ok(RiskReport(score: 30, level: "HIGH", grade: "C", maxSeverity: .high, findings: [fOther, fLA]).hasEvilTwin,
+           "SSID-LOOKALIKE triggers hasEvilTwin")
+        ok(!RiskReport(score: 18, level: "MED", grade: "C", maxSeverity: .medium, findings: [fOther]).hasEvilTwin,
+           "unrelated finding → !hasEvilTwin")
+        ok(!RiskReport(score: 0, level: "OK", grade: "A", maxSeverity: nil, findings: []).hasEvilTwin,
+           "empty findings → !hasEvilTwin")
+
+        // Helpers: isDefaultSSID, hasMixedScriptHomoglyph, riskLevelColor, wpsShortLabel, pmfShortLabel.
+        ok(isDefaultSSID("NETGEAR-5G"), "NETGEAR matches default SSID")
+        ok(!isDefaultSSID("CustomOffice"), "custom name is not default SSID")
+        ok(hasMixedScriptHomoglyph("Cafe\u{0430}"), "Latin + Cyrillic → homoglyph")
+        ok(hasMixedScriptHomoglyph("A\u{03B1}"), "Upper Latin + Greek → homoglyph")
+        ok(!hasMixedScriptHomoglyph("Office5G"), "pure Latin → not homoglyph")
+        ok(!hasMixedScriptHomoglyph("\u{041A}\u{0430}\u{0444}\u{0435}"), "pure Cyrillic → not homoglyph")
+        ok(!hasMixedScriptHomoglyph("12345"), "digits only → not homoglyph")
+
+        eq(riskLevelColor("CRIT"), 196, "CRIT color")
+        eq(riskLevelColor("HIGH"), 208, "HIGH color")
+        eq(riskLevelColor("MED"), 226, "MED color")
+        eq(riskLevelColor("LOW"), 75, "LOW color")
+        eq(riskLevelColor("OK"), 46, "OK color")
+
+        eq(wpsShortLabel(nil), "—", "nil WPS → dash")
+        eq(wpsShortLabel(WPSInfo(locked: true, pinEnabled: true)), "lock", "locked WPS → lock")
+        eq(wpsShortLabel(WPSInfo(locked: false, pinEnabled: true)), "PIN!", "unlocked PIN WPS → PIN!")
+        eq(wpsShortLabel(WPSInfo(locked: false, pinEnabled: false)), "on", "unlocked PBC WPS → on")
+
+        eq(pmfShortLabel("required"), "req", "PMF required")
+        eq(pmfShortLabel("capable"), "cap", "PMF capable")
+        eq(pmfShortLabel("disabled"), "off", "PMF disabled")
+        eq(pmfShortLabel(nil), "—", "PMF nil")
+
+        func codes(_ r: RiskReport) -> Set<String> { Set(r.findings.map(\.code)) }
+
+        // Clean WPA3 network → OK / Grade A / score 0.
+        var clean = mk("HardenedCorp", -50, 36, .ghz5, 80, sec: "WPA3")
+        clean.beaconInterval = 100
+        clean.beacon = BeaconInfo(country: "US", pmf: "required", ciphers: ["CCMP-128"], akms: ["SAE"], ieCount: 12)
+        let rClean = assessNetwork(clean)
+        eq(rClean.score, 0, "hardened WPA3 → score 0")
+        eq(rClean.level, "OK", "hardened WPA3 → OK")
+        eq(rClean.grade, "A", "hardened WPA3 → Grade A")
+        eq(rClean.findings, [], "hardened WPA3 → no findings")
+
+        // 1. Crypto weaknesses: Open, WEP (all 4 triggers), WPA1 (all 3 triggers), TKIP, WPA2-PSK, WPA3-DOWNGRADE, EAP-SHA1.
+        let rOpen = assessNetwork(mk("FreeWifi", -50, 1, .ghz24, sec: "Open"))
+        ok(codes(rOpen).contains("OPEN") && rOpen.level == "CRIT" && rOpen.grade == "D", "Open → CRIT (55, D)")
+
+        ok(codes(assessNetwork(mk("w1", -50, 1, .ghz24, sec: "WEP"))).contains("WEP"), "WEP via security")
+        ok(codes(assessNetwork(mk("w2", -50, 1, .ghz24, sec: "dWEP"))).contains("WEP"), "WEP via dWEP")
+        var wep40 = mk("w3", -50, 1, .ghz24, sec: "WPA3"); wep40.beacon = BeaconInfo(ciphers: ["WEP-40"])
+        ok(codes(assessNetwork(wep40)).contains("WEP"), "WEP via WEP-40 cipher")
+        var wep104 = mk("w4", -50, 1, .ghz24, sec: "WPA3"); wep104.beacon = BeaconInfo(ciphers: ["WEP-104"])
+        ok(codes(assessNetwork(wep104)).contains("WEP"), "WEP via WEP-104 cipher")
+
+        ok(codes(assessNetwork(mk("p1", -50, 1, .ghz24, sec: "WPA"))).contains("WPA1"), "WPA1 via WPA")
+        ok(codes(assessNetwork(mk("p2", -50, 1, .ghz24, sec: "WPA-E"))).contains("WPA1"), "WPA1 via WPA-E")
+        var wpa1Tkip = mk("p3", -50, 1, .ghz24, sec: "WPA3")
+        wpa1Tkip.beacon = BeaconInfo(ciphers: ["TKIP"], wpa1: true)
+        let rWT = assessNetwork(wpa1Tkip)
+        ok(codes(rWT).contains("WPA1") && codes(rWT).contains("TKIP"), "WPA1 via vendor IE + TKIP cipher")
+        eq(rWT.level, "CRIT", "score 65 (>=60) without critical finding → CRIT")
+        eq(rWT.grade, "F", "score 65 → Grade F")
+
+        let rWpa2 = assessNetwork(mk("Home", -50, 6, .ghz24, sec: "WPA2"))
+        ok(codes(rWpa2).contains("WPA2-PSK") && rWpa2.level == "MED" && rWpa2.grade == "C", "WPA2-PSK → MED (15, C)")
+
+        let rTrans = assessNetwork(mk("Trans", -50, 36, .ghz5, sec: "WPA2/3"))
+        ok(codes(rTrans).contains("WPA3-DOWNGRADE") && rTrans.level == "LOW" && rTrans.grade == "B",
+           "WPA2/3 → LOW (8, B)")
+
+        // EAP-SHA1: triggers when 802.1X lacks SHA256 & SuiteB-192; suppressed when either is present.
+        var eap1 = mk("Corp", -50, 36, .ghz5, sec: "WPA2-E"); eap1.beacon = BeaconInfo(akms: ["802.1X"])
+        ok(codes(assessNetwork(eap1)).contains("EAP-SHA1"), "802.1X alone → EAP-SHA1")
+        var eap2 = mk("Corp", -50, 36, .ghz5, sec: "WPA2-E"); eap2.beacon = BeaconInfo(akms: ["802.1X", "802.1X-SHA256"])
+        ok(!codes(assessNetwork(eap2)).contains("EAP-SHA1"), "802.1X-SHA256 suppresses EAP-SHA1")
+        var eap3 = mk("Corp", -50, 36, .ghz5, sec: "WPA3-E"); eap3.beacon = BeaconInfo(akms: ["802.1X", "SuiteB-192"])
+        ok(!codes(assessNetwork(eap3)).contains("EAP-SHA1"), "SuiteB-192 suppresses EAP-SHA1")
+
+        // 2. Management frames & attack surface: NO-PMF, WPS-PIN, WPS-ACTIVE, WPS-LOCKED, WPS-LEAK, IBSS.
+        var noPmf = mk("Home", -50, 6, .ghz24, sec: "WPA2")
+        noPmf.beacon = BeaconInfo(pmf: "disabled", wps: WPSInfo(locked: false, pinEnabled: false))
+        let rNoPmf = assessNetwork(noPmf)
+        ok(codes(rNoPmf).contains("NO-PMF") && codes(rNoPmf).contains("WPS-ACTIVE"), "NO-PMF + WPS-ACTIVE")
+        eq(rNoPmf.level, "HIGH", "score 48 (>=35) without high finding → HIGH")
+
+        var wpsPin = mk("PinAP", -50, 6, .ghz24, sec: "WPA3")
+        wpsPin.beacon = BeaconInfo(wps: WPSInfo(locked: false, pinEnabled: true, manufacturer: "TP-Link", modelName: "Archer"))
+        let rPin = assessNetwork(wpsPin)
+        ok(codes(rPin).contains("WPS-PIN") && codes(rPin).contains("WPS-LEAK"), "WPS-PIN + WPS-LEAK")
+
+        var wpsLocked = mk("LockAP", -50, 6, .ghz24, sec: "WPA3")
+        wpsLocked.beacon = BeaconInfo(wps: WPSInfo(locked: true, pinEnabled: true))
+        let rLocked = assessNetwork(wpsLocked)
+        ok(codes(rLocked).contains("WPS-LOCKED") && !codes(rLocked).contains("WPS-LEAK"), "locked WPS with PIN → WPS-LOCKED")
+
+        var ibss = mk("AdHoc", -50, 6, .ghz24, sec: "WPA3"); ibss.ibss = true
+        let rIbss = assessNetwork(ibss)
+        ok(codes(rIbss).contains("IBSS") && rIbss.level == "HIGH" && rIbss.grade == "C", "IBSS → HIGH (25, C)")
+
+        // 3. Evil Twin, spoofing & beacon anomalies.
+        let ctrl = assessNetwork(mk("Bad\u{1B}AP", -50, 1, .ghz24, sec: "WPA3"))
+        ok(codes(ctrl).contains("SSID-CONTROL"), "control chars → SSID-CONTROL")
+        let homo = assessNetwork(mk("Corp\u{0430}", -50, 1, .ghz24, sec: "WPA3"))
+        ok(codes(homo).contains("SSID-HOMOGLYPH"), "mixed script → SSID-HOMOGLYPH")
+
+        var etA = mk("OfficeWiFi", -45, 36, .ghz5, sec: "WPA3")
+        etA.beacon = BeaconInfo(country: "US", pmf: "required", ieCount: 10)
+        var etB = mk("OfficeWiFi", -48, 6, .ghz24, sec: "Open")
+        etB.beacon = BeaconInfo(country: "US", pmf: "disabled", ieCount: 10)
+        var etC = mk("OfficeWiFi", -55, 40, .ghz5, sec: "WPA3")
+        etC.beacon = BeaconInfo(country: "DE", pmf: "required", ieCount: 10)
+        let etD = mk("OfficeWiFi", -60, 44, .ghz5, sec: "WPA3")        // nil beacon / nil country
+        let etHidden = mk("‹hidden›", -65, 1, .ghz24, sec: "Open", hidden: true)
+        let etLook = mk(" officewifi ", -52, 11, .ghz24, sec: "WPA3")
+        let etBlank = mk("   ", -70, 1, .ghz24, sec: "WPA3")
+        let peerGroup = [etA, etB, etC, etD, etHidden, etLook, etBlank]
+
+        let rEtA = assessNetwork(etA, peers: peerGroup)
+        ok(codes(rEtA).contains("EVIL-TWIN-SEC") && codes(rEtA).contains("EVIL-TWIN-PROFILE")
+           && codes(rEtA).contains("SSID-LOOKALIKE"), "Evil Twin security + PMF/country + lookalike detected")
+        // Country-only profile mismatch (same security, same PMF, different country).
+        let rCountryDiff = assessNetwork(etA, peers: [etA, etC, etD])
+        ok(codes(rCountryDiff).contains("EVIL-TWIN-PROFILE") && !codes(rCountryDiff).contains("EVIL-TWIN-SEC"),
+           "country mismatch triggers EVIL-TWIN-PROFILE")
+        // Blank non-hidden SSID hits !norm.isEmpty false branch without crashing.
+        ok(!codes(assessNetwork(etBlank, peers: peerGroup)).contains("SSID-LOOKALIKE"), "blank SSID skips lookalike")
+        // Peer with nil PMF/country vs self with nil PMF/country hits nil guards.
+        ok(!codes(assessNetwork(etD, peers: [etA, etD])).contains("EVIL-TWIN-PROFILE"), "nil beacon/country skips profile diff")
+
+        var oddBI = mk("Rogue1", -50, 1, .ghz24, sec: "WPA3"); oddBI.beaconInterval = 50
+        ok(codes(assessNetwork(oddBI)).contains("ANOMALOUS-BEACON"), "non-100ms beacon interval → ANOMALOUS-BEACON")
+        var sparse = mk("Rogue2", -50, 1, .ghz24, sec: "WPA3"); sparse.beacon = BeaconInfo(ieCount: 2)
+        ok(codes(assessNetwork(sparse)).contains("ANOMALOUS-BEACON"), "ieCount <= 3 → ANOMALOUS-BEACON")
+        var zeroIE = mk("ZeroIE", -50, 1, .ghz24, sec: "WPA3"); zeroIE.beacon = BeaconInfo(ieCount: 0)
+        ok(!codes(assessNetwork(zeroIE)).contains("ANOMALOUS-BEACON"), "ieCount == 0 does not trigger sparse IE")
+
+        // 4. Recon & info leaks: AP-NAME-LEAK, HIDDEN, DEFAULT-SSID.
+        var apLeak = mk("NETGEAR-24", -50, 1, .ghz24, sec: "WPA3")
+        apLeak.beacon = BeaconInfo(apName: "Lobby-AP1")
+        let rLeak = assessNetwork(apLeak)
+        ok(codes(rLeak).contains("AP-NAME-LEAK") && codes(rLeak).contains("DEFAULT-SSID"), "AP-NAME-LEAK + DEFAULT-SSID")
+        let rHid = assessNetwork(mk("‹hidden›", -60, 1, .ghz24, sec: "WPA3", hidden: true))
+        ok(codes(rHid).contains("HIDDEN") && !codes(rHid).contains("DEFAULT-SSID"), "HIDDEN finding on cloaked AP")
+
+        // enrichRisks + formatSecuritySummary (all 5 levels, un-enriched fallback, with & without Evil Twin).
+        let mixedRaw = [
+            mk("OpenAP", -45, 1, .ghz24, sec: "Open"),           // CRIT
+            ibss,                                                 // HIGH
+            mk("HomeWPA2", -55, 6, .ghz24, sec: "WPA2"),         // MED
+            mk("TransAP", -60, 36, .ghz5, sec: "WPA2/3"),        // LOW
+            clean,                                                // OK
+        ]
+        let sumClean = formatSecuritySummary(mixedRaw)
+        ok(sumClean[0].contains("CRIT 1") && sumClean[0].contains("HIGH 1") && sumClean[0].contains("MED 1")
+           && sumClean[0].contains("LOW 1") && sumClean[0].contains("OK 1"), "summary counts all 5 risk tiers")
+        ok(sumClean[1].contains("no Evil Twin"), "summary reports no Evil Twin when absent")
+
+        let enrichedET = enrichRisks([etA, etB])
+        let sumET = formatSecuritySummary(enrichedET)
+        ok(sumET[1].contains("EVIL TWIN") && sumET[1].contains("OfficeWiFi"), "summary highlights Evil Twin SSID")
+
+        // formatAuditReport: 0 findings (singular & plural) + risky networks (connected & non-connected).
+        let auditOne = formatAuditReport([clean]).joined(separator: "\n")
+        ok(auditOne.contains("No security findings across 1 network."), "singular no-findings message")
+        let auditTwo = formatAuditReport([clean, clean]).joined(separator: "\n")
+        ok(auditTwo.contains("No security findings across 2 networks."), "plural no-findings message")
+        let auditRisky = formatAuditReport(
+            [mk("MyOpen", -45, 1, .ghz24, sec: "Open"), mk("OtherOpen", -55, 6, .ghz24, sec: "Open"), etHidden],
+            connSSID: "MyOpen"
+        ).joined(separator: "\n")
+        ok(auditRisky.contains("▸ MyOpen") && auditRisky.contains("OtherOpen")
+           && auditRisky.contains("OPEN") && auditRisky.contains("HIDDEN"),
+           "audit report renders connected mark and prioritized findings")
+        let auditNoConn = formatAuditReport([mk("OtherOpen", -55, 6, .ghz24, sec: "Open")]).joined(separator: "\n")
+        ok(!auditNoConn.contains("▸ ") && auditNoConn.contains("OtherOpen"), "audit report without connSSID omits marker")
+        // Pre-enriched networks keep their cross-band Evil Twin findings even after band filtering.
+        let filtered5G = enrichedET.filter { $0.band == .ghz5 }
+        let auditPreEnriched = formatAuditReport(filtered5G).joined(separator: "\n")
+        ok(auditPreEnriched.contains("EVIL-TWIN-SEC"), "pre-enriched cross-band Evil Twin preserved after band filter")
     }
 
     // MARK: Survey aggregation
@@ -674,9 +1157,9 @@ func order(_ nets: [BSS]) -> String { nets.map { $0.ssid }.joined() }
     // MARK: JSON output (--json array element)
 
     /// Encode one network the way --json does and decode it back to a dictionary.
-    static func jsonObject(_ b: BSS) -> [String: Any] {
+    static func jsonObject(_ b: BSS, securityMode: Bool = false) -> [String: Any] {
         let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys]
-        let data = try! enc.encode(NetworkJSON(b, ts: "2026-10-15T12:00:00.000Z", version: "1.0"))
+        let data = try! enc.encode(NetworkJSON(b, ts: "2026-10-15T12:00:00.000Z", version: "1.0", securityMode: securityMode))
         return try! JSONSerialization.jsonObject(with: data) as! [String: Any]
     }
 
@@ -684,24 +1167,89 @@ func order(_ nets: [BSS]) -> String { nets.map { $0.ssid }.joined() }
         eq(hexString([0x00, 0xAB, 0x7F]), "00ab7f", "hexString: lowercase, two digits per byte")
         eq(hexString([]), "", "hexString of nothing is empty")
 
-        let full = jsonObject(mk("Home", -48, 36, .ghz5, 80, noise: -92, sec: "WPA3", util: 0.25))
+        var rich = mk("Home", -48, 100, .ghz5, 80, noise: -92, sec: "WPA3", util: 0.25)
+        rich.bssid = "aa:bb:cc:dd:ee:ff"
+        rich.beaconInterval = 100
+        rich.ibss = true
+        rich.phyModes = ["11ax", "11ac"]
+        rich.beacon = BeaconInfo(
+            utilization: 0.25, stationCount: 7, admissionCapacity: 5000, country: "US",
+            secondaryOffset: 1, wifiGen: 6, maxStreams: 4, bssColor: 19, pmf: "required",
+            ciphers: ["CCMP-128"], akms: ["SAE"], amendments: ["11k", "11r", "11v"],
+            apName: "AP\u{1B}1", vendors: ["Ubiquiti"], maxLegacyRateMbps: 54.0,
+            ieCount: 12, ieBytes: 180, ieIDs: ["48", "255:35"]
+        )
+        let full = jsonObject(rich)
         eq(full["ssid"] as? String, "Home", "a printable name is unchanged")
         eq(full["ssidHex"] as? String, "486f6d65", "ssidHex carries the bytes as broadcast")
+        eq(full["bssid"] as? String, "aa:bb:cc:dd:ee:ff", "bssid")
+        eq(full["apName"] as? String, "AP·1", "apName is sanitized")
         eq(full["rssi"] as? Int, -48, "rssi")
         eq(full["noise"] as? Int, -92, "measured noise is present")
         eq(full["snr"] as? Int, 44, "snr when noise is measured")
-        eq(full["channel"] as? Int, 36, "channel")
+        eq(full["channel"] as? Int, 100, "channel")
         eq(full["band"] as? String, "5 GHz", "band uses the long label")
         eq(full["widthMHz"] as? Int, 80, "width")
+        eq(full["centerFreqMHz"] as? Int, 5500, "centerFreqMHz")
+        eq(full["freqSpanMHz"] as? [Int], [5490, 5570], "freqSpanMHz")
+        eq(full["dfs"] as? Bool, true, "ch 100 is DFS")
+        eq(full["secondaryOffset"] as? String, "above", "secondaryOffset +1 → above")
         eq(full["security"] as? String, "WPA3", "security")
+        eq(full["pmf"] as? String, "required", "pmf")
+        eq(full["ciphers"] as? [String], ["CCMP-128"], "ciphers")
+        eq(full["akms"] as? [String], ["SAE"], "akms")
         eq(full["hidden"] as? Bool, false, "hidden flag")
+        eq(full["ibss"] as? Bool, true, "ibss flag")
+        eq(full["wifiGen"] as? String, "Wi-Fi 6 (802.11ax)", "wifiGen")
+        eq(full["phyModes"] as? [String], ["11ax", "11ac"], "phyModes")
+        eq(full["streams"] as? Int, 4, "streams")
+        eq(full["bssColor"] as? Int, 19, "bssColor")
+        eq(full["beaconIntervalMs"] as? Int, 100, "beaconIntervalMs")
+        eq(full["country"] as? String, "US", "country")
         eq(full["utilization"] as? Double, 0.25, "QBSS utilization when broadcast")
+        eq(full["stations"] as? Int, 7, "stations")
+        eq(full["admissionCapacity"] as? Int, 5000, "admissionCapacity")
+        eq(full["amendments"] as? [String], ["11k", "11r", "11v"], "amendments")
+        eq(full["vendors"] as? [String], ["Ubiquiti"], "vendors")
+        eq(full["maxLegacyRateMbps"] as? Double, 54.0, "maxLegacyRateMbps")
+        eq(full["ieCount"] as? Int, 12, "ieCount")
+        eq(full["ieBytes"] as? Int, 180, "ieBytes")
+        eq(full["ieIDs"] as? [String], ["48", "255:35"], "ieIDs")
         eq(full["ts"] as? String, "2026-10-15T12:00:00.000Z", "every object carries ts")
         eq(full["version"] as? String, "1.0", "every object carries version")
+        ok(full["riskScore"] == nil && full["findings"] == nil && full["wpa1"] == nil && full["wps"] == nil,
+           "Normal mode JSON omits Security mode fields")
+
+        // Security mode JSON: pre-populated risk + wpa1 + wps, and fallback risk when nil.
+        var secRich = rich
+        secRich.beacon?.wpa1 = true
+        secRich.beacon?.wps = WPSInfo(configured: true, locked: false, pinEnabled: true, manufacturer: "Acme")
+        secRich.risk = assessNetwork(secRich)
+        let secObj = jsonObject(secRich, securityMode: true)
+        eq(secObj["wpa1"] as? Bool, true, "security JSON includes wpa1 when present")
+        ok(secObj["wps"] != nil && secObj["riskScore"] as? Int != nil
+           && secObj["riskLevel"] as? String != nil && secObj["riskGrade"] as? String != nil
+           && (secObj["findings"] as? [[String: Any]])?.isEmpty == false,
+           "security JSON includes risk score, level, grade, wps, findings")
+        let secFallback = jsonObject(mk("PlainWPA3", -50, 36, .ghz5, sec: "WPA3"), securityMode: true)
+        eq(secFallback["riskScore"] as? Int, 0, "security JSON computes risk when BSS.risk is nil")
+        eq(secFallback["riskLevel"] as? String, "OK", "clean WPA3 → OK")
+        eq(secFallback["riskGrade"] as? String, "A", "clean WPA3 → A")
+        ok(secFallback["wpa1"] == nil && secFallback["wps"] == nil, "absent wpa1/wps omitted even in security JSON")
+
+        // secondaryOffset below / none & unknown band omits centerFreqMHz/freqSpanMHz.
+        var below = mk("b", -60, 11, .ghz24, 40); below.beacon = BeaconInfo(secondaryOffset: -1)
+        eq(jsonObject(below)["secondaryOffset"] as? String, "below", "secondaryOffset -1 → below")
+        var noneOff = mk("n", -60, 6, .ghz24, 20); noneOff.beacon = BeaconInfo(secondaryOffset: 0)
+        eq(jsonObject(noneOff)["secondaryOffset"] as? String, "none", "secondaryOffset 0 → none")
+        let unk = jsonObject(mk("u", -70, 0, .unknown))
+        ok(unk["centerFreqMHz"] == nil && unk["freqSpanMHz"] == nil && unk["wifiGen"] == nil,
+           "unknown band omits frequency and wifiGen")
 
         let bare = jsonObject(mk("x", -70, 6, .ghz24))
-        ok(bare["noise"] == nil && bare["snr"] == nil && bare["utilization"] == nil,
-           "unmeasured noise / snr and absent QBSS are omitted, not null")
+        ok(bare["noise"] == nil && bare["snr"] == nil && bare["utilization"] == nil
+           && bare["ciphers"] == nil && bare["vendors"] == nil,
+           "unmeasured noise / snr and absent IE fields are omitted, not null")
 
         // A hostile name: JSONEncoder escapes C0 but passes C1 (U+009B, the 8-bit CSI) and
         // Cf through, so `jq -r .ssid` used to print a live escape sequence.
@@ -712,6 +1260,101 @@ func order(_ nets: [BSS]) -> String { nets.map { $0.ssid }.joined() }
         let hidden = jsonObject(mk("‹hidden›", -60, 11, .ghz24, hidden: true))
         eq(hidden["ssid"] as? String, "‹hidden›", "a hidden network keeps the marker")
         ok(hidden["ssidHex"] == nil, "a hidden network has no ssidHex: the marker is not a name")
+    }
+
+    // MARK: Full signal detail card
+
+    static func testDetail() {
+        let was = Ansi.enabled
+        defer { Ansi.enabled = was }
+        Ansi.enabled = false
+
+        // Connected 2.4 GHz HT40+ network with every field + history + active link + non-printable SSID.
+        var full = mk("Home\u{1B}X", -48, 1, .ghz24, 40, noise: -92, sec: "WPA2/3", util: 0.4)
+        full.bssid = "11:22:33:44:55:66"
+        full.beaconInterval = 100
+        full.phyModes = ["11ax", "11n"]
+        full.beacon = BeaconInfo(
+            utilization: 0.4, stationCount: 1, admissionCapacity: 25000, country: "US",
+            secondaryOffset: 1, wifiGen: 6, maxStreams: 1, bssColor: 12, pmf: "capable",
+            ciphers: ["CCMP-128"], akms: ["SAE", "PSK"], amendments: ["11k", "11v", "WMM"],
+            apName: "Office-AP", vendors: ["Apple", "Broadcom"], maxLegacyRateMbps: 54.0,
+            ieCount: 15, ieBytes: 210, ieIDs: ["0", "48", "255:35"]
+        )
+        let link = LinkInfo(txRateMbps: 866.7, txPowerMW: 25, phyMode: "11ax", hardwareAddress: "aa:bb:cc:dd:ee:ff")
+        let fullLines = formatNetworkDetail(full, connSSID: "Home\u{1B}X", history: [-52, -48, -50], link: link)
+        let joined = fullLines.joined(separator: "\n")
+        ok(fullLines[0].contains("▸ Home·X") && fullLines[0].contains("[connected]"), "connected title + sanitized name")
+        ok(joined.contains("SSID hex"), "sanitized SSID shows hex row")
+        ok(joined.contains("Office-AP"), "AP name shown")
+        ok(joined.contains("11:22:33:44:55:66"), "BSSID shown")
+        ok(joined.contains("Country"), "Country shown")
+        ok(joined.contains("SNR 44 dB"), "measured noise + SNR shown")
+        ok(joined.contains("Session RSSI") && joined.contains("3 scans"), "history stats shown")
+        ok(joined.contains("HT40 secondary") && joined.contains("above"), "HT40 secondary shown")
+        ok(joined.contains("1 spatial stream") && !joined.contains("1 spatial streams"), "singular stream grammar")
+        ok(joined.contains("1 station") && !joined.contains("1 stations"), "singular station grammar")
+        ok(joined.contains("BSS color") && joined.contains("12"), "BSS color shown")
+        ok(joined.contains("Beacon interval") && joined.contains("100 ms"), "beacon interval shown")
+        ok(joined.contains("PMF capable"), "PMF shown")
+        ok(joined.contains("CCMP-128") && joined.contains("SAE, PSK"), "ciphers & AKMs shown")
+        ok(joined.contains("11k · 11v · WMM"), "amendments shown")
+        ok(joined.contains("Apple, Broadcom"), "vendors shown")
+        ok(joined.contains("15 elements (210 B)"), "IE summary shown")
+        ok(joined.contains("Active link") && joined.contains("Tx 866.7 Mbps") && joined.contains("25 mW"), "active link shown")
+
+        // Plural streams & stations + 5 GHz DFS + empty link.
+        var dfsNet = mk("Corp5G", -62, 100, .ghz5, 80, sec: "WPA3-E")
+        dfsNet.beacon = BeaconInfo(stationCount: 4, wifiGen: 6, maxStreams: 4)
+        let dfsJoined = formatNetworkDetail(dfsNet, connSSID: "Corp5G", link: LinkInfo()).joined(separator: "\n")
+        ok(dfsJoined.contains("DFS"), "DFS tag shown on 5 GHz DFS channel")
+        ok(dfsJoined.contains("4 spatial streams") && dfsJoined.contains("4 stations"), "plural grammar")
+        ok(!dfsJoined.contains("Active link"), "empty LinkInfo omits Active link row")
+
+        // Minimal / hidden / IBSS / unknown band / unknown width / no beacon / no streams.
+        var bare = mk("‹hidden›", -80, 0, .unknown, 0, sec: "Open", hidden: true)
+        bare.ibss = true
+        bare.phyModes = ["11g"]
+        let bareLines = formatNetworkDetail(bare)
+        let bareJoined = bareLines.joined(separator: "\n")
+        ok(bareLines[0].contains("hidden") && bareLines[0].contains("IBSS / ad-hoc"), "hidden + IBSS tags")
+        ok(bareJoined.contains("noise unmeasured") && bareJoined.contains("unknown width"), "unmeasured fallbacks")
+        ok(bareJoined.contains("802.11g") && !bareJoined.contains("spatial stream"), "gen without streams")
+        ok(!bareJoined.contains("Session RSSI") && !bareJoined.contains("QBSS load"), "absent optional rows omitted")
+
+        // Plain network: no title tags and unknown Wi-Fi generation (omits Standard row).
+        let plain = formatNetworkDetail(mk("PlainAP", -70, 6, .ghz24, 20))
+        eq(plain[0], "PlainAP", "plain network has no bracketed tags")
+        ok(!plain.joined(separator: "\n").contains("Standard"), "unknown Wi-Fi gen omits Standard row")
+
+        // Security mode detail cards: clean (no findings), risky + full WPS + WPA1, unconfigured/locked WPS, empty WPS.
+        let secClean = formatNetworkDetail(mk("SafeAP", -50, 36, .ghz5, sec: "WPA3"), securityMode: true).joined(separator: "\n")
+        ok(secClean.contains("Risk score") && secClean.contains("OK 0/100 (Grade A)")
+           && secClean.contains("no passive weaknesses"), "security detail for clean AP")
+
+        var secRisky = mk("OldRouter", -55, 1, .ghz24, sec: "WPA2")
+        secRisky.beacon = BeaconInfo(
+            wpa1: true,
+            wps: WPSInfo(configured: true, locked: false, pinEnabled: true, pbcEnabled: true,
+                         manufacturer: "Linksys", modelName: "WRT")
+        )
+        secRisky.risk = assessNetwork(secRisky)
+        let secRiskyTxt = formatNetworkDetail(secRisky, securityMode: true).joined(separator: "\n")
+        ok(secRiskyTxt.contains("Risk score") && secRiskyTxt.contains("WPA1")
+           && secRiskyTxt.contains("configured · unlocked · PIN · PBC")
+           && secRiskyTxt.contains("Linksys / WRT")
+           && secRiskyTxt.contains("Legacy WPA1"), "security detail shows findings, WPS state/device, WPA1")
+
+        var secLocked = mk("LockedWPS", -55, 6, .ghz24, sec: "WPA3")
+        secLocked.beacon = BeaconInfo(wps: WPSInfo(configured: false, locked: true))
+        let secLockedTxt = formatNetworkDetail(secLocked, securityMode: true).joined(separator: "\n")
+        ok(secLockedTxt.contains("unconfigured · locked") && !secLockedTxt.contains("WPS device"),
+           "security detail shows unconfigured/locked WPS and omits device when no leak")
+
+        var secEmptyWPS = mk("BareWPS", -55, 11, .ghz24, sec: "WPA3")
+        secEmptyWPS.beacon = BeaconInfo(wps: WPSInfo())
+        let secEmptyWPSTxt = formatNetworkDetail(secEmptyWPS, securityMode: true).joined(separator: "\n")
+        ok(secEmptyWPSTxt.contains("WPS state") && secEmptyWPSTxt.contains("present"), "empty WPS renders as 'present'")
     }
 
     // MARK: ANSI styling, palette & clipping
@@ -843,6 +1486,13 @@ func order(_ nets: [BSS]) -> String { nets.map { $0.ssid }.joined() }
         }
         eq(parseArguments([]), .success(Options()), "no flags → TUI")
         eq(parseArguments(["--once"]), .success(Options(mode: .once)), "--once")
+        eq(parseArguments(["--once", "--verbose"]), .success(Options(mode: .once, verbose: true)), "--once --verbose")
+        eq(parseArguments(["--once", "-v"]), .success(Options(mode: .once, verbose: true)), "--once -v")
+        eq(parseArguments(["--audit"]), .success(Options(mode: .audit, security: true)), "--audit enables security mode")
+        eq(parseArguments(["--security"]), .success(Options(mode: .tui, security: true)), "--security TUI")
+        eq(parseArguments(["-S"]), .success(Options(mode: .tui, security: true)), "-S TUI")
+        eq(parseArguments(["--once", "--security"]), .success(Options(mode: .once, security: true)), "--once --security")
+        eq(parseArguments(["--json", "-S"]), .success(Options(mode: .json, security: true)), "--json -S")
         eq(parseArguments(["--json"]), .success(Options(mode: .json)), "--json")
         eq(parseArguments(["--diag"]), .success(Options(mode: .diag)), "--diag")
         eq(parseArguments(["--json", "--json"]), .success(Options(mode: .json)), "repeating a mode is harmless")
@@ -866,10 +1516,12 @@ func order(_ nets: [BSS]) -> String { nets.map { $0.ssid }.joined() }
         eq(err(["--diag", "--json"]), "error: --diag and --json are mutually exclusive (see --help)", "two modes")
         eq(err(["--once", "--report", "x"]), "error: --once and --report are mutually exclusive (see --help)",
            "--report is a mode too")
+        eq(err(["--audit", "--json"]), "error: --audit and --json are mutually exclusive (see --help)",
+           "--audit is mutually exclusive with other modes")
 
         eq(err(["--band"]), "error: --band needs 2.4|5|6|all (see --help)", "--band without a value")
         eq(err(["--band", "7"]), "error: --band needs 2.4|5|6|all (see --help)", "--band unknown")
-        eq(err(["--sort", "colour"]), "error: --sort needs power|snr|channel|name|band|width|security|load (see --help)",
+        eq(err(["--sort", "colour"]), "error: --sort needs power|snr|channel|name|band|width|security|load|gen|sta|risk (see --help)",
            "--sort unknown")
         eq(err(["--exclude-ssid", ""]), "error: --exclude-ssid needs a network name (see --help)", "--exclude-ssid empty")
         eq(err(["--log"]), "error: --log needs a file path (see --help)", "--log without a value")
@@ -877,7 +1529,7 @@ func order(_ nets: [BSS]) -> String { nets.map { $0.ssid }.joined() }
         eq(err(["--fast"]), "error: unknown option '--fast' (see --help)", "unknown flag")
 
         // Every --sort name maps to a key, and every key's prefs name maps back to it.
-        for k in [SortKey.power, .snr, .channel, .name, .band, .width, .security, .util] {
+        for k in [SortKey.power, .snr, .channel, .name, .band, .width, .security, .util, .gen, .stations, .risk] {
             eq(sortNames[k.label.lowercased()], k, "prefs round-trip for \(k.label)")
         }
         eq(cmpDir(1.5, 2.5, desc: true), 1, "cmpDir works on Double too")

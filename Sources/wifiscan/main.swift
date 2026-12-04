@@ -55,13 +55,50 @@ final class Scanner {
         return hits.first ?? "?"
     }
 
+    static let phyModeChecks: [(CWPHYMode, String)] = [
+        (.mode11a, "11a"), (.mode11b, "11b"), (.mode11g, "11g"),
+        (.mode11n, "11n"), (.mode11ac, "11ac"), (.mode11ax, "11ax"),
+    ]
+
+    static func phyModes(_ n: CWNetwork) -> [String] {
+        var modes: [String] = []
+        for (m, label) in phyModeChecks where n.supportsPHYMode(m) { modes.append(label) }
+        // Probe 802.11be via rawValue (7) so the build stays compatible with macOS 12–14 SDKs.
+        if let be = CWPHYMode(rawValue: 7), n.supportsPHYMode(be) { modes.append("11be") }
+        return modes
+    }
+
+    func linkInfo() -> LinkInfo? {
+        guard let iface = iface else { return nil }
+        let ch = iface.wlanChannel()
+        let tx = iface.transmitRate()
+        let pwr = iface.transmitPower()
+        let r = iface.rssiValue()
+        let nm = iface.noiseMeasurement()
+        let info = LinkInfo(
+            txRateMbps: tx > 0 ? tx : nil,
+            txPowerMW: pwr > 0 ? pwr : nil,
+            rssi: r < 0 ? r : nil,
+            noise: nm < 0 ? nm : nil,
+            channel: ch?.channelNumber,
+            band: ch.map { Band.from($0.channelBand.rawValue) },
+            widthMHz: ch.map { widthCodeToMHz($0.channelWidth.rawValue) },
+            phyMode: phyModeCodeToLabel(iface.activePHYMode().rawValue),
+            countryCode: iface.countryCode(),
+            hardwareAddress: iface.hardwareAddress()
+        )
+        return info == LinkInfo() ? nil : info
+    }
+
     func scan() -> (nets: [BSS], error: String?) {
         guard let iface = iface else { return ([], "no Wi-Fi interface") }
         do {
-            let raw = try iface.scanForNetworks(withName: nil)
+            let raw = try iface.scanForNetworks(withName: nil, includeHidden: true)
             let nets = raw.map { n -> BSS in
                 let ch = n.wlanChannel
                 let name = n.ssid ?? ""     // nil or "" both mean cloaked / masked
+                let beacon = parseBeaconIEs(n.informationElementData)
+                let modes = Scanner.phyModes(n)
                 return BSS(
                     ssid: name.isEmpty ? "‹hidden›" : name,
                     rssi: n.rssiValue,
@@ -71,7 +108,13 @@ final class Scanner {
                     widthMHz: widthCodeToMHz(ch?.channelWidth.rawValue ?? 0),
                     security: Scanner.securityLabel(n),
                     hidden: name.isEmpty,
-                    utilization: qbssUtilization(n.informationElementData)
+                    utilization: beacon?.utilization,
+                    bssid: n.bssid,
+                    country: n.countryCode,
+                    beaconInterval: n.beaconInterval > 0 ? n.beaconInterval : nil,
+                    ibss: n.ibss ? true : nil,
+                    phyModes: modes.isEmpty ? nil : modes,
+                    beacon: beacon
                 )
             }
             return (nets, nil)
@@ -148,34 +191,51 @@ func termSize() -> Layout {
 
 func bandFilterLabel(_ b: Band?) -> String { b?.longLabel ?? "All bands" }
 
+private struct ColWidths {
+    let gutter: Int
+    let ssid, chan, band, width, gen, nss, sig, bar, snr, sta, util, sec, freq, cc, trend: Int
+}
+
 /// Table column widths (responsive-ish; SSID flexes to fill). Shared by renderTable
 /// and tableSortRegions so the on-screen layout and the mouse hit-test can't drift.
-/// The Load (QBSS airtime) and Trend (sparkline) columns only appear once the window
-/// is wide enough to spare the room, so narrow terminals lose nothing.
-private func tableColWidths(_ cols: Int) -> (ssid: Int, chan: Int, band: Int, width: Int, sig: Int, bar: Int, snr: Int, util: Int, sec: Int, trend: Int) {
-    let chan = 7, band = 5, width = 6, sig = 6, bar = 11, snr = 5, sec = 7
+/// Extra telemetry columns appear progressively as the terminal widens.
+private func tableColWidths(_ cols: Int, selectable: Bool = false) -> ColWidths {
+    let gutter = selectable ? 2 : 0
+    let chan = 5, band = 4, width = 5, sig = 5, bar = 11, snr = 4, sec = 7
+    let gen = cols >= 78 ? 3 : 0                         // Wi-Fi generation (7/6E/6/5/4)
     let util = cols >= 84 ? 5 : 0                        // QBSS airtime column
-    let trend = cols >= 96 ? App.historyLen : 0          // sparkline column, wide screens only
-    let nCols = 8 + (util > 0 ? 1 : 0) + (trend > 0 ? 1 : 0)
-    let fixed = chan + band + width + sig + bar + snr + util + sec + trend + (nCols - 1) // gaps
+    let nss = cols >= 90 ? 3 : 0                         // MIMO spatial streams (2ss/4ss)
+    let sta = cols >= 96 ? 4 : 0                         // QBSS associated station count
+    let trend = cols >= 108 ? App.historyLen : 0         // sparkline column
+    let freq = cols >= 116 ? 5 : 0                       // center frequency (MHz)
+    let cc = cols >= 124 ? 2 : 0                         // country code (IE 7 / CoreWLAN)
+    let extras = [gen, util, nss, sta, trend, freq, cc].filter { $0 > 0 }.count
+    let nCols = 8 + extras
+    let fixed = gutter + chan + band + width + gen + nss + sig + bar + snr + sta + util + sec + freq + cc + trend + (nCols - 1)
     let ssid = max(14, min(32, cols - fixed))
-    return (ssid, chan, band, width, sig, bar, snr, util, sec, trend)
+    return ColWidths(gutter: gutter, ssid: ssid, chan: chan, band: band, width: width, gen: gen, nss: nss,
+                     sig: sig, bar: bar, snr: snr, sta: sta, util: util, sec: sec, freq: freq, cc: cc, trend: trend)
 }
 
 /// x-ranges (1-based screen columns) of each header cell paired with the sort key a
 /// click on it selects. Order mirrors renderTable's columns; "dBm", "Signal" and
 /// "Trend" all sort by power. Used by mouse click-to-sort.
-func tableSortRegions(_ cols: Int) -> [(range: ClosedRange<Int>, key: SortKey)] {
-    let w = tableColWidths(cols)
+func tableSortRegions(_ cols: Int, selectable: Bool = false) -> [(range: ClosedRange<Int>, key: SortKey)] {
+    let w = tableColWidths(cols, selectable: selectable)
     var order: [(Int, SortKey)] = [
         (w.ssid, .name), (w.chan, .channel), (w.band, .band), (w.width, .width),
-        (w.sig, .power), (w.bar, .power), (w.snr, .snr),
     ]
+    if w.gen > 0 { order.append((w.gen, .gen)) }
+    if w.nss > 0 { order.append((w.nss, .gen)) }
+    order.append(contentsOf: [(w.sig, .power), (w.bar, .power), (w.snr, .snr)])
+    if w.sta > 0 { order.append((w.sta, .stations)) }
     if w.util > 0 { order.append((w.util, .util)) }
     order.append((w.sec, .security))
+    if w.freq > 0 { order.append((w.freq, .channel)) }
+    if w.cc > 0 { order.append((w.cc, .name)) }
     if w.trend > 0 { order.append((w.trend, .power)) }
     var regions: [(range: ClosedRange<Int>, key: SortKey)] = []
-    var x = 1
+    var x = 1 + w.gutter
     for (width, key) in order {
         regions.append((x...(x + width - 1), key))
         x += width + 1   // +1 for the " " separator between columns
@@ -183,22 +243,31 @@ func tableSortRegions(_ cols: Int) -> [(range: ClosedRange<Int>, key: SortKey)] 
     return regions
 }
 
-private func renderTable(_ nets: [BSS], cols: Int, connSSID: String?, history: [String: [Int]]) -> [String] {
-    let w = tableColWidths(cols)
-    let (wSSID, wChan, wBand, wWidth, wSig, wBar, wSnr, wUtil, wSec, wTrend) = (w.ssid, w.chan, w.band, w.width, w.sig, w.bar, w.snr, w.util, w.sec, w.trend)
+private func renderTable(_ nets: [BSS], cols: Int, connSSID: String?, history: [String: [Int]],
+                         selectedIndex: Int? = nil) -> [String] {
+    let selectable = selectedIndex != nil
+    let w = tableColWidths(cols, selectable: selectable)
+    let gutterPad = selectable ? "  " : ""
     var out: [String] = []
 
     var headerCells = [
-        padTo("SSID", wSSID), padLeft("Chan", wChan), padTo("Band", wBand),
-        padLeft("Width", wWidth), padLeft("dBm", wSig), padTo("Signal", wBar),
-        padLeft("SNR", wSnr),
+        padTo("SSID", w.ssid), padLeft("Chan", w.chan), padTo("Band", w.band),
+        padLeft("Width", w.width),
     ]
-    if wUtil > 0 { headerCells.append(padLeft("Load", wUtil)) }
-    headerCells.append(padTo("Sec", wSec))
-    if wTrend > 0 { headerCells.append(padTo("Trend", wTrend)) }
-    out.append(Ansi.bold(Ansi.fg256(headerCells.joined(separator: " "), Pal.text)))
+    if w.gen > 0 { headerCells.append(padLeft("Gen", w.gen)) }
+    if w.nss > 0 { headerCells.append(padLeft("NSS", w.nss)) }
+    headerCells.append(contentsOf: [padLeft("dBm", w.sig), padTo("Signal", w.bar), padLeft("SNR", w.snr)])
+    if w.sta > 0 { headerCells.append(padLeft("Sta", w.sta)) }
+    if w.util > 0 { headerCells.append(padLeft("Load", w.util)) }
+    headerCells.append(padTo("Sec", w.sec))
+    if w.freq > 0 { headerCells.append(padLeft("MHz", w.freq)) }
+    if w.cc > 0 { headerCells.append(padTo("CC", w.cc)) }
+    if w.trend > 0 { headerCells.append(padTo("Trend", w.trend)) }
+    out.append(gutterPad + Ansi.bold(Ansi.fg256(headerCells.joined(separator: " "), Pal.text)))
 
-    for n in nets {
+    for (idx, n) in nets.enumerated() {
+        let isSelected = selectedIndex == idx
+        let prefix = selectable ? (isSelected ? Ansi.bold(Ansi.fg256("› ", Pal.heading)) : "  ") : ""
         let snrStr = n.snr.map { "\($0)" } ?? "—"
         let widthStr = n.widthMHz > 0 ? "\(n.widthMHz)" : "—"
         let connected = connSSID != nil && !n.hidden && n.ssid == connSSID
@@ -209,36 +278,172 @@ private func renderTable(_ nets: [BSS], cols: Int, connSSID: String?, history: [
         // (the connected-match test above compares the raw name, so it's unaffected).
         let safeName = sanitizeSSID(n.ssid)
         let ssidText = connected ? "▸ " + safeName : safeName
-        let ssid = connected
-            ? Ansi.bold(Ansi.fg256(padTo(ssidText, wSSID), Pal.accent))
-            : Ansi.fg256(padTo(ssidText, wSSID), n.hidden ? Pal.label : Pal.value)
-        let chan = padLeft("\(n.channel)", wChan)
-        let band = Ansi.bandColored(padTo(n.band.label, wBand), n.band)
-        let dbm = Ansi.signalColored(padLeft("\(n.rssi)", wSig), n.rssi)
+        let ssid: String
+        if connected {
+            ssid = Ansi.bold(Ansi.fg256(padTo(ssidText, w.ssid), Pal.accent))
+        } else if isSelected {
+            ssid = Ansi.bold(Ansi.fg256(padTo(ssidText, w.ssid), Pal.badgeFg))
+        } else {
+            ssid = Ansi.fg256(padTo(ssidText, w.ssid), n.hidden ? Pal.label : Pal.value)
+        }
+        let chan = padLeft(n.channelLabel, w.chan)
+        let band = Ansi.bandColored(padTo(n.band.label, w.band), n.band)
+        let dbm = Ansi.signalColored(padLeft("\(n.rssi)", w.sig), n.rssi)
         // signalBar already emits exactly (wBar-1) blocks + 1 space = wBar visible
         // cells, so it is dropped into the row directly — never padded. (padTo on an
         // ANSI string counts escape bytes and would truncate mid-escape.)
-        let bar = Ansi.signalBar(n.rssi, width: wBar - 1) + " "
-        let snr = padLeft(snrStr, wSnr)
-        let sec = padTo(n.security, wSec)
-        var cells = [ssid, chan, band, padLeft(widthStr, wWidth), dbm, bar, snr]
-        if wUtil > 0 {
+        let bar = Ansi.signalBar(n.rssi, width: w.bar - 1) + " "
+        let snr = padLeft(snrStr, w.snr)
+        let sec = padTo(n.security, w.sec)
+        var cells = [ssid, chan, band, padLeft(widthStr, w.width)]
+        if w.gen > 0 {
+            let g = n.wifiGenShort
+            cells.append(Ansi.fg256(padLeft(g, w.gen), g == "—" ? Pal.label : Pal.value))
+        }
+        if w.nss > 0 {
+            let s = n.maxStreams.map { "\($0)ss" } ?? "—"
+            cells.append(Ansi.fg256(padLeft(s, w.nss), n.maxStreams == nil ? Pal.label : Pal.value))
+        }
+        cells.append(contentsOf: [dbm, bar, snr])
+        if w.sta > 0 {
+            let st = n.stationCount.map { "\($0)" } ?? "—"
+            cells.append(Ansi.fg256(padLeft(st, w.sta), n.stationCount == nil ? Pal.label : Pal.value))
+        }
+        if w.util > 0 {
             // QBSS airtime, coloured like the channel map (green quiet → red busy).
             let cell = n.utilization.map {
-                Ansi.congestionColored(padLeft("\(Int(($0 * 100).rounded()))%", wUtil), $0)
-            } ?? Ansi.fg256(padLeft("—", wUtil), Pal.label)
+                Ansi.congestionColored(padLeft("\(Int(($0 * 100).rounded()))%", w.util), $0)
+            } ?? Ansi.fg256(padLeft("—", w.util), Pal.label)
             cells.append(cell)
         }
         cells.append(sec)
-        if wTrend > 0 {
+        if w.freq > 0 {
+            let fc = n.centerFreqMHz
+            let fStr = fc > 0 ? "\(Int(fc))" : "—"
+            cells.append(Ansi.fg256(padLeft(fStr, w.freq), Pal.label))
+        }
+        if w.cc > 0 {
+            let cc = n.effectiveCountry ?? "—"
+            cells.append(Ansi.fg256(padTo(cc, w.cc), Pal.label))
+        }
+        if w.trend > 0 {
             // Right-align the sparkline so the latest sample sits at the column edge;
             // colour it by the current signal so trend and strength read together.
             let samples = history[netKey(n)] ?? [n.rssi]
             let spark = sparkline(samples)
-            let padded = String(repeating: " ", count: max(0, wTrend - displayWidth(spark))) + spark
+            let padded = String(repeating: " ", count: max(0, w.trend - displayWidth(spark))) + spark
             cells.append(Ansi.signalColored(padded, n.rssi))
         }
-        out.append(cells.joined(separator: " "))
+        out.append(prefix + cells.joined(separator: " "))
+    }
+    return out
+}
+
+private struct SecColWidths {
+    let gutter: Int
+    let ssid, risk, sec, pmf, wps, chan, band, sig, bar, gen, sta, cc: Int
+}
+
+private func securityColWidths(_ cols: Int, selectable: Bool = false) -> SecColWidths {
+    let gutter = selectable ? 2 : 0
+    let risk = 8, sec = 7, pmf = 3, wps = 4, chan = 5, band = 4, sig = 5
+    let bar = cols >= 88 ? 10 : 0
+    let gen = cols >= 96 ? 3 : 0
+    let sta = cols >= 104 ? 4 : 0
+    let cc = cols >= 112 ? 2 : 0
+    let extras = [bar, gen, sta, cc].filter { $0 > 0 }.count
+    let nCols = 8 + extras
+    let fixed = gutter + risk + sec + pmf + wps + chan + band + sig + bar + gen + sta + cc + (nCols - 1)
+    let ssid = max(14, min(30, cols - fixed))
+    return SecColWidths(gutter: gutter, ssid: ssid, risk: risk, sec: sec, pmf: pmf, wps: wps,
+                        chan: chan, band: band, sig: sig, bar: bar, gen: gen, sta: sta, cc: cc)
+}
+
+func securitySortRegions(_ cols: Int, selectable: Bool = false) -> [(range: ClosedRange<Int>, key: SortKey)] {
+    let w = securityColWidths(cols, selectable: selectable)
+    var order: [(Int, SortKey)] = [
+        (w.ssid, .name), (w.risk, .risk), (w.sec, .security), (w.pmf, .risk),
+        (w.wps, .risk), (w.chan, .channel), (w.band, .band), (w.sig, .power),
+    ]
+    if w.bar > 0 { order.append((w.bar, .power)) }
+    if w.gen > 0 { order.append((w.gen, .gen)) }
+    if w.sta > 0 { order.append((w.sta, .stations)) }
+    if w.cc > 0 { order.append((w.cc, .name)) }
+    var regions: [(range: ClosedRange<Int>, key: SortKey)] = []
+    var x = 1 + w.gutter
+    for (width, key) in order {
+        regions.append((x...(x + width - 1), key))
+        x += width + 1
+    }
+    return regions
+}
+
+private func renderSecurityTable(_ nets: [BSS], cols: Int, connSSID: String?,
+                                 selectedIndex: Int? = nil) -> [String] {
+    let selectable = selectedIndex != nil
+    let w = securityColWidths(cols, selectable: selectable)
+    let gutterPad = selectable ? "  " : ""
+    var out: [String] = []
+
+    var headerCells = [
+        padTo("SSID", w.ssid), padTo("Risk", w.risk), padTo("Sec", w.sec),
+        padTo("PMF", w.pmf), padTo("WPS", w.wps), padLeft("Chan", w.chan),
+        padTo("Band", w.band), padLeft("dBm", w.sig),
+    ]
+    if w.bar > 0 { headerCells.append(padTo("Signal", w.bar)) }
+    if w.gen > 0 { headerCells.append(padLeft("Gen", w.gen)) }
+    if w.sta > 0 { headerCells.append(padLeft("Sta", w.sta)) }
+    if w.cc > 0 { headerCells.append(padTo("CC", w.cc)) }
+    out.append(gutterPad + Ansi.bold(Ansi.fg256(headerCells.joined(separator: " "), Pal.text)))
+
+    for (idx, n) in nets.enumerated() {
+        let isSelected = selectedIndex == idx
+        let prefix = selectable ? (isSelected ? Ansi.bold(Ansi.fg256("› ", Pal.heading)) : "  ") : ""
+        let connected = connSSID != nil && !n.hidden && n.ssid == connSSID
+        let safeName = sanitizeSSID(n.ssid)
+        let ssidText = connected ? "▸ " + safeName : safeName
+        let ssid: String
+        if connected {
+            ssid = Ansi.bold(Ansi.fg256(padTo(ssidText, w.ssid), Pal.accent))
+        } else if isSelected {
+            ssid = Ansi.bold(Ansi.fg256(padTo(ssidText, w.ssid), Pal.badgeFg))
+        } else {
+            ssid = Ansi.fg256(padTo(ssidText, w.ssid), n.hidden ? Pal.label : Pal.value)
+        }
+
+        let r = n.risk ?? assessNetwork(n)
+        let riskStr = padTo(r.level, 4) + padLeft("\(r.score)", 4)
+        let riskCell = Ansi.bold(Ansi.fg256(riskStr, riskLevelColor(r.level)))
+        let secColor = (n.security == "Open" || n.security == "WEP" || n.security == "dWEP") ? 196
+            : (n.security == "WPA" || n.security == "WPA-E") ? 208 : Pal.value
+        let secCell = Ansi.fg256(padTo(n.security, w.sec), secColor)
+
+        let pmfStr = pmfShortLabel(n.beacon?.pmf)
+        let pmfColor = pmfStr == "req" ? 46 : (pmfStr == "cap" ? 226 : (pmfStr == "off" ? 208 : Pal.label))
+        let pmfCell = Ansi.fg256(padTo(pmfStr, w.pmf), pmfColor)
+
+        let wpsStr = wpsShortLabel(n.beacon?.wps)
+        let wpsColor = wpsStr == "PIN!" ? 196 : (wpsStr == "on" ? 226 : (wpsStr == "lock" ? 75 : Pal.label))
+        let wpsCell = Ansi.fg256(padTo(wpsStr, w.wps), wpsColor)
+
+        let chan = padLeft(n.channelLabel, w.chan)
+        let band = Ansi.bandColored(padTo(n.band.label, w.band), n.band)
+        let dbm = Ansi.signalColored(padLeft("\(n.rssi)", w.sig), n.rssi)
+
+        var cells = [ssid, riskCell, secCell, pmfCell, wpsCell, chan, band, dbm]
+        if w.bar > 0 { cells.append(Ansi.signalBar(n.rssi, width: w.bar - 1) + " ") }
+        if w.gen > 0 {
+            let g = n.wifiGenShort
+            cells.append(Ansi.fg256(padLeft(g, w.gen), g == "—" ? Pal.label : Pal.value))
+        }
+        if w.sta > 0 {
+            let st = n.stationCount.map { "\($0)" } ?? "—"
+            cells.append(Ansi.fg256(padLeft(st, w.sta), n.stationCount == nil ? Pal.label : Pal.value))
+        }
+        if w.cc > 0 {
+            cells.append(Ansi.fg256(padTo(n.effectiveCountry ?? "—", w.cc), Pal.label))
+        }
+        out.append(prefix + cells.joined(separator: " "))
     }
     return out
 }
@@ -337,6 +542,7 @@ final class App: @unchecked Sendable {
     var locationStatus = "unknown"
     var ifaceName = "—"            // cached so draw() never calls CoreWLAN per frame
     var connSSID: String?
+    var linkInfo: LinkInfo?
     var generation = 0             // bumped on every visible state change; the loop draws only when it advances
 
     // --- UI state (main-thread-confined; not locked) ---
@@ -344,6 +550,9 @@ final class App: @unchecked Sendable {
     var ascending = false
     var bandFilter: Band? = nil
     var graphMode = false
+    var securityMode = false
+    var riskyOnly = false
+    var inspectMode = false
     var showHelp = false
     var autoRefresh = true
     var interval: TimeInterval = 6
@@ -352,11 +561,13 @@ final class App: @unchecked Sendable {
     static let minInterval: TimeInterval = 5
     static let maxInterval: TimeInterval = 60
     var scroll = 0
+    var selected = 0
     var quit = false
 
     // --- config (set once at startup, read-only afterwards) ---
     var excludeSSIDs: Set<String> = []   // --exclude-ssid: your own APs, kept out of recommendations
     var logPath: String?                 // --log: append every scan as survey JSONL
+    var verbose = false                  // --verbose / -v: full per-network details in --once
 
     /// SSIDs kept out of the congestion/recommendation model: yours. The connected
     /// network is always excluded — moving your own AP moves its energy with it, so
@@ -375,6 +586,8 @@ final class App: @unchecked Sendable {
 
     // --- mouse hit-test state, refreshed each draw (main-thread-confined) ---
     var headerScreenRow = -1                                  // 1-based row of the table header (-1 = none/graph)
+    var bodyStartRow = -1                                     // 1-based screen row of first visible data row
+    var bodyVisibleRows = 0                                   // count of rendered data rows
     var sortRegions: [(range: ClosedRange<Int>, key: SortKey)] = []
     /// Sort key whose header cell covers 1-based screen column `col`, if any.
     func sortColumnAt(_ col: Int) -> SortKey? { sortRegions.first { $0.range.contains(col) }?.key }
@@ -394,6 +607,7 @@ final class App: @unchecked Sendable {
     init() {
         ifaceName = scanner.interfaceName
         connSSID = scanner.currentSSID
+        linkInfo = scanner.linkInfo()
     }
 
     /// Kick off a scan on a background thread. Returns false if one is already in
@@ -415,17 +629,19 @@ final class App: @unchecked Sendable {
             // The front-end may be denied the connected SSID (it isn't an app session
             // under macOS 26's redaction rules); the helper always is — fall back to it.
             let conn = self.scanner.currentSSID ?? result.conn
+            let link = result.link ?? self.scanner.linkInfo()
+            let enriched = result.error == nil ? enrichRisks(result.nets) : []
             if result.error == nil, let path = self.logPath {
                 appendSurveyLog(path, nets: result.nets, conn: conn)
             }
             self.lock.lock()
             if result.error == nil {
-                self.nets = result.nets
+                self.nets = enriched
                 // Append this scan's RSSI to each network's ring buffer. WiFi scans
                 // routinely miss a beacon, so an absent network keeps its history for
                 // graceMisses consecutive misses before it's dropped — one bad scan
                 // shouldn't wipe a stable neighbour's trend.
-                let live = Set(result.nets.map { netKey($0) })
+                let live = Set(enriched.map { netKey($0) })
                 // Collect the misses first: removing from `history` while iterating
                 // its keys view would copy the whole dictionary on the first removal.
                 let missing = self.history.keys.filter { !live.contains($0) }
@@ -438,7 +654,7 @@ final class App: @unchecked Sendable {
                         self.historyMiss[key] = misses
                     }
                 }
-                for n in result.nets {
+                for n in enriched {
                     let key = netKey(n)
                     self.historyMiss[key] = nil
                     self.history[key, default: []].append(n.rssi)
@@ -451,6 +667,7 @@ final class App: @unchecked Sendable {
             if let s = result.status { self.locationStatus = s }
             self.ifaceName = iface
             self.connSSID = conn
+            self.linkInfo = link
             self.lastScan = Date()
             self.scanCount += 1
             self.generation += 1
@@ -460,9 +677,9 @@ final class App: @unchecked Sendable {
     }
 
     func snapshot() -> (nets: [BSS], err: String?, last: Date?, scanning: Bool, count: Int,
-                        iface: String, conn: String?, loc: String) {
+                        iface: String, conn: String?, loc: String, link: LinkInfo?) {
         lock.lock(); defer { lock.unlock() }
-        return (nets, scanError, lastScan, scanning, scanCount, ifaceName, connSSID, locationStatus)
+        return (nets, scanError, lastScan, scanning, scanCount, ifaceName, connSSID, locationStatus, linkInfo)
     }
 
     /// Bump the redraw generation under the lock (called on the main thread on input).
@@ -471,7 +688,10 @@ final class App: @unchecked Sendable {
     func readGeneration() -> Int { lock.lock(); defer { lock.unlock() }; return generation }
 
     func visibleNets(_ all: [BSS]) -> [BSS] {
-        let filtered = bandFilter == nil ? all : all.filter { $0.band == bandFilter }
+        var filtered = bandFilter == nil ? all : all.filter { $0.band == bandFilter }
+        if securityMode && riskyOnly {
+            filtered = filtered.filter { ($0.risk?.score ?? 0) > 0 }
+        }
         return sortNets(filtered, by: sortKey, ascending: ascending)
     }
 }
@@ -673,15 +893,49 @@ func runInteractive(app: App) {
     HelperClient.shared.shutdown()
 }
 
+func toggleSecurityMode(_ app: App) {
+    app.securityMode.toggle()
+    if app.securityMode {
+        if app.sortKey == .power { app.sortKey = .risk; app.ascending = false }
+    } else {
+        app.riskyOnly = false
+        if app.sortKey == .risk { app.sortKey = .power; app.ascending = false }
+    }
+    app.scroll = 0
+    app.selected = 0
+}
+
 func handleKey(_ k: Character, app: App) {
     // The help overlay is modal-lite: whatever the key, just dismiss it.
     if app.showHelp { app.showHelp = false; app.markDirty(); return }
+    if app.inspectMode {
+        switch k {
+        case "q", "\u{04}", "\u{03}": app.quit = true
+        case "\u{1B}", "\r", "\n", "i", "\u{7F}": app.inspectMode = false; app.scroll = 0
+        case "?": app.showHelp = true; app.scroll = 0
+        case "m": toggleSecurityMode(app)
+        case "r": app.triggerScan()
+        case "a": app.autoRefresh.toggle()
+        case "j": app.selected += 1; app.scroll = 0
+        case "k": app.selected = max(0, app.selected - 1); app.scroll = 0
+        case "d", " ": app.scroll += 5
+        case "u": app.scroll = max(0, app.scroll - 5)
+        default: break
+        }
+        app.markDirty()
+        return
+    }
     switch k {
     case "q", "\u{1B}", "\u{04}", "\u{03}": app.quit = true  // q / Esc / Ctrl-D / Ctrl-C (ISIG is off)
     case "?": app.showHelp = true; app.scroll = 0
+    case "m": toggleSecurityMode(app)
+    case "f":
+        if app.securityMode { app.riskyOnly.toggle(); app.scroll = 0; app.selected = 0 }
     case "r": app.triggerScan()
     case "a": app.autoRefresh.toggle()
-    case "g", "\t": app.graphMode.toggle(); app.scroll = 0
+    case "g", "\t": app.graphMode.toggle(); app.inspectMode = false; app.scroll = 0
+    case "\r", "\n", "i":
+        if !app.graphMode { app.inspectMode = true; app.scroll = 0 }
     case "p": setSort(app, .power)
     case "s": setSort(app, .snr)
     case "c": setSort(app, .channel)
@@ -689,15 +943,22 @@ func handleKey(_ k: Character, app: App) {
     case "w": setSort(app, .width)
     case "e": setSort(app, .security)
     case "l": setSort(app, .util)
+    case "v": setSort(app, .gen)
+    case "t": setSort(app, .stations)
+    case "x": setSort(app, .risk)
     case "b": cycleBand(app)
-    case "1": app.bandFilter = .ghz24; app.scroll = 0
-    case "2": app.bandFilter = .ghz5; app.scroll = 0
-    case "6": app.bandFilter = .ghz6; app.scroll = 0
-    case "0": app.bandFilter = nil; app.scroll = 0
-    case "j": app.scroll += 1
-    case "k": app.scroll = max(0, app.scroll - 1)
-    case "d", " ": app.scroll += 10
-    case "u": app.scroll = max(0, app.scroll - 10)
+    case "1": app.bandFilter = .ghz24; app.scroll = 0; app.selected = 0
+    case "2": app.bandFilter = .ghz5; app.scroll = 0; app.selected = 0
+    case "6": app.bandFilter = .ghz6; app.scroll = 0; app.selected = 0
+    case "0": app.bandFilter = nil; app.scroll = 0; app.selected = 0
+    case "j":
+        if app.graphMode { app.scroll += 1 } else { app.selected += 1 }
+    case "k":
+        if app.graphMode { app.scroll = max(0, app.scroll - 1) } else { app.selected = max(0, app.selected - 1) }
+    case "d", " ":
+        if app.graphMode { app.scroll += 10 } else { app.selected += 10 }
+    case "u":
+        if app.graphMode { app.scroll = max(0, app.scroll - 10) } else { app.selected = max(0, app.selected - 10) }
     case "+", "=": app.interval = min(App.maxInterval, app.interval + 1)
     case "-", "_": app.interval = max(App.minInterval, app.interval - 1)
     default: break
@@ -708,17 +969,34 @@ func handleKey(_ k: Character, app: App) {
 func handleMouse(_ m: MouseEvent, app: App) {
     // Wheel reports as buttons 64 (up) / 65 (down), regardless of press/release.
     if m.button & 64 != 0 {
-        if m.button & 1 == 0 { app.scroll = max(0, app.scroll - 3) }   // wheel up
-        else { app.scroll += 3 }                                       // wheel down (draw clamps)
+        let delta = (m.button & 1 == 0) ? -3 : 3
+        if app.graphMode || app.inspectMode {
+            app.scroll = max(0, app.scroll + delta)
+        } else {
+            app.selected = max(0, app.selected + delta)
+        }
         app.markDirty()
         return
     }
-    // Left-button press on the table header → sort by the clicked column. Bit 5 (32)
-    // marks motion/drag; the low two bits select the button (0 = left).
+    // Left-button press on the table header → sort by the clicked column; press on a
+    // data row → select it (clicking the already-selected row opens the inspector).
     let leftPress = m.press && m.button & 0b11 == 0 && m.button & 32 == 0
-    guard leftPress, !app.graphMode, m.row == app.headerScreenRow else { return }
-    if let key = app.sortColumnAt(m.col) {
-        setSort(app, key)
+    guard leftPress, !app.graphMode, !app.inspectMode, !app.showHelp else { return }
+    if m.row == app.headerScreenRow {
+        if let key = app.sortColumnAt(m.col) {
+            setSort(app, key)
+            app.markDirty()
+        }
+        return
+    }
+    if app.bodyStartRow > 0, m.row >= app.bodyStartRow, m.row < app.bodyStartRow + app.bodyVisibleRows {
+        let clicked = app.scroll + (m.row - app.bodyStartRow)
+        if clicked == app.selected {
+            app.inspectMode = true
+            app.scroll = 0
+        } else {
+            app.selected = clicked
+        }
         app.markDirty()
     }
 }
@@ -726,6 +1004,7 @@ func handleMouse(_ m: MouseEvent, app: App) {
 func setSort(_ app: App, _ key: SortKey) {
     if app.sortKey == key { app.ascending.toggle() } else { app.sortKey = key; app.ascending = false }
     app.scroll = 0
+    app.selected = 0
 }
 
 func cycleBand(_ app: App) {
@@ -736,17 +1015,25 @@ func cycleBand(_ app: App) {
     case .ghz6, .unknown: app.bandFilter = nil
     }
     app.scroll = 0
+    app.selected = 0
 }
 
 func draw(_ app: App) {
     let layout = termSize()
     let snap = app.snapshot()
     let visible = app.visibleNets(snap.nets)
+    if visible.isEmpty {
+        app.selected = 0
+        app.inspectMode = false
+    } else if app.selected >= visible.count {
+        app.selected = visible.count - 1
+    }
 
     // Live window/tab title (OSC 2), emitted only when it changes. Shown by Ghostty
     // et al.; restored to the saved title on exit (see leaveRaw).
     if Ansi.enabled {
-        let title = "wifiscan — \(snap.nets.count) networks · \(snap.iface)"
+        let modeSuffix = app.securityMode ? " [SECURITY]" : ""
+        let title = "wifiscan\(modeSuffix) — \(snap.nets.count) networks · \(snap.iface)"
         if title != app.lastTitle {
             app.lastTitle = title
             writeRaw("\u{1B}]2;\(title)\u{07}")
@@ -759,19 +1046,30 @@ func draw(_ app: App) {
     let spinner = spinnerFrames[app.spinnerTick % spinnerFrames.count]
     let scanningTag = snap.scanning ? Ansi.fg256(" \(spinner) scanning…", Pal.scanning) : ""
     let lastStr = snap.last.map { timeFormatter.string(from: $0) } ?? "—"
-    let head1 = Ansi.bg256(Ansi.bold(Ansi.fg256("  wifiscan  ", Pal.badgeFg)), Pal.badgeBg)
+    let txTag = snap.link?.txRateMbps.map {
+        Ansi.fg256("  tx ", Pal.label) + Ansi.fg256(formatRateMbps($0), Pal.value)
+    } ?? ""
+    let badge = app.securityMode
+        ? Ansi.bg256(Ansi.bold(Ansi.fg256("  wifiscan [SECURITY]  ", Pal.badgeFg)), 160)
+        : Ansi.bg256(Ansi.bold(Ansi.fg256("  wifiscan  ", Pal.badgeFg)), Pal.badgeBg)
+    let head1 = badge
         + " " + Ansi.fg256("iface ", Pal.label) + Ansi.fg256(snap.iface, Pal.value)
         + Ansi.fg256("  connected ", Pal.label) + Ansi.fg256(snap.conn.map(sanitizeSSID) ?? "—", Pal.value)
+        + txTag
         + Ansi.fg256("  location ", Pal.label)
         + Ansi.fg256(snap.loc, snap.loc == "authorized" ? Pal.accent : Pal.warn)
         + scanningTag
     lines.append(clipAnsi(head1, layout.cols))
 
-    let head2 = Ansi.fg256("networks ", Pal.label) + Ansi.bold("\(snap.nets.count)")
+    let modeLabel = app.securityMode ? Ansi.bold(Ansi.fg256("Security", 208)) : "Normal"
+    let viewLabel = app.inspectMode ? "inspect" : (app.graphMode ? "channel-map" : "list")
+    let filterDesc = bandFilterLabel(app.bandFilter) + (app.securityMode && app.riskyOnly ? " · risky-only" : "")
+    let head2 = Ansi.fg256("mode ", Pal.label) + modeLabel
+        + Ansi.fg256("  networks ", Pal.label) + Ansi.bold("\(snap.nets.count)")
         + Ansi.fg256("  shown ", Pal.label) + "\(visible.count)"
-        + Ansi.fg256("  view ", Pal.label) + (app.graphMode ? "channel-map" : "list")
+        + Ansi.fg256("  view ", Pal.label) + viewLabel
         + Ansi.fg256("  sort ", Pal.label) + app.sortKey.label + (app.ascending ? "↑" : "↓")
-        + Ansi.fg256("  filter ", Pal.label) + bandFilterLabel(app.bandFilter)
+        + Ansi.fg256("  filter ", Pal.label) + filterDesc
         + Ansi.fg256("  auto ", Pal.label) + (app.autoRefresh ? "on(\(Int(app.interval))s)" : "off")
         + Ansi.fg256("  last ", Pal.label) + lastStr
     lines.append(clipAnsi(head2, layout.cols))
@@ -788,55 +1086,77 @@ func draw(_ app: App) {
         lines.append(clipAnsi(Ansi.dim("  Enable 'wifiscan' in System Settings → Privacy & Security → Location Services, then rerun."), layout.cols))
     }
 
-    // Body
-    let recLines = renderRecommendations(snap.nets, excluding: app.effectiveExclusions(conn: snap.conn))
-    let footer = footerLines(layout.cols)
-    let chrome = lines.count + recLines.count + footer.count + 2
+    // Bottom summary panel: channel recommendations in Normal mode, security alerts in Security mode.
+    let bottomPanel = app.securityMode
+        ? formatSecuritySummary(snap.nets)
+        : renderRecommendations(snap.nets, excluding: app.effectiveExclusions(conn: snap.conn))
+    let footer = footerLines(layout.cols, securityMode: app.securityMode)
+    let chrome = lines.count + bottomPanel.count + footer.count + 2
     let bodyBudget = max(3, layout.rows - chrome)
+    let hist = app.historyCopy()
 
-    // A band filter can empty the view while networks exist — say so instead of
-    // leaving an unexplained blank screen.
-    let filteredOut = Ansi.dim("  no networks in this band filter (\(bandFilterLabel(app.bandFilter))) — press 0 for all bands")
+    // A band or risky-only filter can empty the view while networks exist — say so clearly.
+    let filteredOut = app.securityMode && app.riskyOnly
+        ? Ansi.dim("  no risky networks match filter (\(filterDesc)) — press f for all or 0 for all bands")
+        : Ansi.dim("  no networks in this band filter (\(bandFilterLabel(app.bandFilter))) — press 0 for all bands")
     var body: [String]
     if app.showHelp {
         body = helpOverlayLines()
+    } else if app.inspectMode, !visible.isEmpty {
+        let target = visible[app.selected]
+        body = formatNetworkDetail(target, connSSID: snap.conn, history: hist[netKey(target)] ?? [],
+                                   link: snap.link, securityMode: app.securityMode)
+        body.append("")
+        body.append(Ansi.dim("  [j/k] prev/next (\(app.selected + 1)/\(visible.count)) · [m] switch mode · [u/d] scroll · [Enter/Esc/i] back"))
     } else if app.graphMode {
         body = renderGraph(visible, cols: layout.cols)
         if body.isEmpty && !snap.nets.isEmpty { body = [filteredOut] }
+    } else if app.securityMode {
+        body = renderSecurityTable(visible, cols: layout.cols, connSSID: snap.conn,
+                                   selectedIndex: visible.isEmpty ? nil : app.selected)
+        if visible.isEmpty && !snap.nets.isEmpty { body.append(filteredOut) }
     } else {
-        body = renderTable(visible, cols: layout.cols, connSSID: snap.conn, history: app.historyCopy())
+        body = renderTable(visible, cols: layout.cols, connSSID: snap.conn, history: hist,
+                           selectedIndex: visible.isEmpty ? nil : app.selected)
         if visible.isEmpty && !snap.nets.isEmpty { body.append(filteredOut) }
     }
-    // Scroll handling (keep header row when scrolling table).
-    let headerRow = (!app.graphMode && !app.showHelp && !body.isEmpty) ? body.removeFirst() : nil
-    let maxScroll = max(0, body.count - bodyBudget + (headerRow != nil ? 1 : 0))
+    // Scroll handling (keep header row when scrolling table; keep selected row visible).
+    let isTable = !app.graphMode && !app.showHelp && !app.inspectMode
+    let headerRow = (isTable && !body.isEmpty) ? body.removeFirst() : nil
+    let viewportRows = max(1, bodyBudget - (headerRow != nil ? 1 : 0))
+    if isTable && !visible.isEmpty {
+        if app.selected < app.scroll { app.scroll = app.selected }
+        if app.selected >= app.scroll + viewportRows { app.scroll = app.selected - viewportRows + 1 }
+    }
+    let maxScroll = max(0, body.count - viewportRows)
     if app.scroll > maxScroll { app.scroll = maxScroll }
-    var bodyView = Array(body.dropFirst(app.scroll).prefix(bodyBudget - (headerRow != nil ? 1 : 0)))
+    var bodyView = Array(body.dropFirst(app.scroll).prefix(viewportRows))
     if let h = headerRow { bodyView.insert(h, at: 0) }
 
-    // Record where the table header lands (1-based screen row) and the clickable
-    // column regions, so a mouse click can map to a sort column. bodyView[0] is the
-    // header, so it renders at the next screen row after the chrome already in `lines`.
+    // Record where the table header and data rows land (1-based screen rows) for mouse clicks.
     if headerRow != nil {
         app.headerScreenRow = lines.count + 1
-        app.sortRegions = tableSortRegions(layout.cols)
+        app.bodyStartRow = lines.count + 2
+        app.bodyVisibleRows = min(viewportRows, max(0, visible.count - app.scroll))
+        app.sortRegions = app.securityMode
+            ? securitySortRegions(layout.cols, selectable: !visible.isEmpty)
+            : tableSortRegions(layout.cols, selectable: !visible.isEmpty)
     } else {
         app.headerScreenRow = -1
+        app.bodyStartRow = -1
+        app.bodyVisibleRows = 0
     }
 
     // Clip EVERY body/recommendation line to the terminal width — an over-long row
     // would wrap (DECAWM) and shear the whole frame on narrow windows.
     lines.append(contentsOf: bodyView.map { clipAnsi($0, layout.cols) })
-    // Pad the body region so the bottom chrome sits flush at the bottom. `used` must
-    // count ALL trailing lines — the separator (+1), the recommendations, and the
-    // footer — otherwise the assembled frame overshoots layout.rows by one and the
-    // prefix(layout.rows) below clips the last line (the footer).
-    let used = lines.count + 1 + recLines.count + footer.count
+    // Pad the body region so the bottom chrome sits flush at the bottom.
+    let used = lines.count + 1 + bottomPanel.count + footer.count
     if used < layout.rows {
         lines.append(contentsOf: Array(repeating: "", count: layout.rows - used))
     }
     lines.append(Ansi.dim(String(repeating: "─", count: min(layout.cols, 120))))
-    lines.append(contentsOf: recLines.map { clipAnsi($0, layout.cols) })
+    lines.append(contentsOf: bottomPanel.map { clipAnsi($0, layout.cols) })
     lines.append(contentsOf: footer.map { clipAnsi($0, layout.cols) })   // never wrap the layout
 
     // Paint. Clear each line rather than wiping the whole screen every frame (that
@@ -857,11 +1177,16 @@ func draw(_ app: App) {
 
 /// Key hints sized to the window: the widest variant that fits, so the line never
 /// gets chopped mid-word by the frame clipper. `?` always opens the full list.
-func footerLines(_ cols: Int) -> [String] {
-    let variants = [
-        "[q]uit  [?]help  [r]escan  [g]raph  [a]uto  sort p/s/c/n/w/e/[l]oad  [b]and 1/2/6/0  j/k u/d scroll  [+/-]interval  ·  wheel scrolls · click a header to sort",
-        "[q]uit  [?]help  [r]escan  [g]raph  [a]uto  sort p/s/c/n/w/e/l  [b]and 1/2/6/0  j/k scroll  [+/-]interval",
-        "[q]uit  [?]help  [r]escan  [g]raph  [b]and  j/k scroll",
+func footerLines(_ cols: Int, securityMode: Bool = false) -> [String] {
+    let variants = securityMode ? [
+        "[q]uit  [?]help  [m]Normal-mode  [Enter/i]findings  [f]risky-only  [x]sort-risk  [r]escan  [g]raph  [b]and 1/2/6/0  j/k select",
+        "[q]uit  [?]help  [m]mode  [Enter]findings  [f]risky  [x]risk  [r]escan  [b]and  j/k",
+        "[q]uit  [?]help  [m]mode  [Enter]findings  [f]risky",
+        "[q]uit  [?]help",
+    ] : [
+        "[q]uit  [?]help  [m]Security-mode  [Enter/i]inspect  [r]escan  [g]raph  [a]uto  sort p/s/c/n/w/e/l/v/t  [b]and 1/2/6/0  j/k",
+        "[q]uit  [?]help  [m]Security  [Enter]inspect  [r]escan  [g]raph  sort p/s/c/n/w/e/l/v/t  j/k",
+        "[q]uit  [?]help  [m]mode  [Enter]inspect  [g]raph  [b]and",
         "[q]uit  [?]help",
     ]
     let text = variants.first { displayWidth($0) <= cols } ?? variants.last!
@@ -871,22 +1196,25 @@ func footerLines(_ cols: Int) -> [String] {
 /// The `?` key's overlay, rendered in place of the table/graph body.
 private func helpOverlayLines() -> [String] {
     let rows: [(String, String)] = [
-        ("q · Esc · Ctrl-C", "quit"),
+        ("q · Esc · Ctrl-C", "quit (Esc closes inspector first)"),
         ("?", "toggle this help"),
+        ("m", "switch mode: Normal (RF setup) ↔ Security (Whitehat audit)"),
+        ("Enter / i", "inspect selected Wi-Fi signal (RF details or full security findings)"),
+        ("f", "toggle risky-only filter (Security mode)"),
         ("r", "rescan now"),
         ("a", "toggle auto-refresh"),
         ("g / Tab", "toggle channel-map view"),
-        ("p s c n w e l", "sort: power · SNR · channel · name · width · security · load"),
+        ("p s c n w e l v t x", "sort: power · SNR · chan · name · width · sec · load · gen · sta · risk"),
         ("(same key again)", "reverse the sort direction"),
         ("b · 1 2 6 0", "cycle band · filter 2.4 / 5 / 6 / all"),
-        ("j k · ↓ ↑", "scroll one line"),
-        ("u d · PgUp PgDn · Space", "scroll 10 lines (Space: down)"),
+        ("j k · ↓ ↑", "select next / previous network (or scroll graph)"),
+        ("u d · PgUp PgDn · Space", "jump 10 networks (Space: down)"),
         ("+ / -", "auto-refresh interval (5–60 s)"),
-        ("mouse", "wheel scrolls · click a column header to sort"),
+        ("mouse", "wheel scrolls · click header to sort · click row to select/inspect"),
     ]
     var out = [Ansi.bold(Ansi.fg256("Keys", Pal.heading)), ""]
     for (k, v) in rows {
-        out.append("  " + Ansi.fg256(padTo(k, 20), Pal.accent) + Ansi.fg256(v, Pal.text))
+        out.append("  " + Ansi.fg256(padTo(k, 23), Pal.accent) + Ansi.fg256(v, Pal.text))
     }
     out.append("")
     out.append(Ansi.dim("  press any key to close"))
@@ -900,12 +1228,18 @@ func runDiag(app: App) {
     let res = HelperClient.shared.scan()   // scan via the open-launched helper, like the TUI
     defer { HelperClient.shared.shutdown() }
     let named = res.nets.filter { !$0.hidden }.count
+    let link = res.link ?? s.linkInfo()
     print("wifiscan diagnostics")
     print("  version            : \(wifiscanVersion)")
     print("  interface          : \(s.interfaceName)")
     print("  power on           : \(s.powerOn)")
     print("  connected ssid     : \(s.currentSSID.map(sanitizeSSID) ?? "—")")
     print("  helper conn ssid   : \(res.conn.map(sanitizeSSID) ?? "—")")
+    if let tx = link?.txRateMbps { print("  link tx rate       : \(formatRateMbps(tx))") }
+    if let pwr = link?.txPowerMW { print("  link tx power      : \(pwr) mW") }
+    if let phy = link?.phyMode { print("  link active PHY    : \(phy)") }
+    if let cc = link?.countryCode { print("  interface country  : \(cc)") }
+    if let mac = link?.hardwareAddress { print("  interface MAC      : \(mac)") }
     print("  helper location    : \(res.status ?? "unknown")")
     print("  scan error         : \(res.error ?? "none")")
     print("  networks found     : \(res.nets.count)")
@@ -923,13 +1257,10 @@ func runDiag(app: App) {
     }
 }
 
-// MARK: - One-shot (non-interactive) mode
+// MARK: - One-shot (non-interactive) & Audit modes
 
-/// `--once` / `--json` exit 3 (with a line on stderr) when the scan helper failed — not
-/// running from a .app, the helper timing out, no Wi-Fi interface. An empty result from a
-/// failed scan used to print `[]` and exit 0, so a cron job with a plain `swift build`
-/// binary logged empty arrays nightly and nobody noticed. Exit 3 is blescan's "no scan
-/// performed" status, so one check covers both tools.
+/// `--once` / `--audit` / `--json` exit 3 (with a line on stderr) when the scan helper
+/// failed — not running from a .app, helper timeout, no Wi-Fi interface.
 func runOnce(app: App, json: Bool) {
     let result = HelperClient.shared.scan()
     HelperClient.shared.shutdown()   // one-shot mode: don't leave a daemon behind
@@ -941,29 +1272,54 @@ func runOnce(app: App, json: Bool) {
         }
     }
     let conn = app.scanner.currentSSID ?? result.conn
+    let link = result.link ?? app.scanner.linkInfo()
     if result.error == nil, let path = app.logPath {
         appendSurveyLog(path, nets: result.nets, conn: conn)   // log the FULL scan, pre-filter
     }
-    var all = result.nets
+    var all = enrichRisks(result.nets)
     if let bf = app.bandFilter { all = all.filter { $0.band == bf } }
     let nets = sortNets(all, by: app.sortKey, ascending: app.ascending)
     if json {
         let iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let ts = iso.string(from: Date())   // one stamp for the whole array: it is one scan
-        let arr = nets.map { NetworkJSON($0, ts: ts, version: wifiscanVersion) }
+        let arr = nets.map { NetworkJSON($0, ts: ts, version: wifiscanVersion, securityMode: app.securityMode) }
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let d = try? enc.encode(arr), let s = String(data: d, encoding: .utf8) { print(s) }
         else { print("[]") }
         return
     }
-    print(Ansi.bold("wifiscan — \(nets.count) networks  (iface \(app.scanner.interfaceName), connected \(conn.map(sanitizeSSID) ?? "—"))"))
+    let txNote = link?.txRateMbps.map { ", tx \(formatRateMbps($0))" } ?? ""
+    let modeTag = app.securityMode ? " [SECURITY AUDIT]" : ""
+    print(Ansi.bold("wifiscan\(modeTag) — \(nets.count) networks  (iface \(app.scanner.interfaceName), connected \(conn.map(sanitizeSSID) ?? "—")\(txNote))"))
     if let e = result.error { print(Ansi.fg256("scan error: \(e)", Pal.error)) }
     if !nets.isEmpty && result.status != "authorized" && nets.contains(where: { $0.hidden }) {
         print(Ansi.fg256("⚠ SSIDs hidden — enable 'wifiscan' in System Settings → Privacy & Security → Location Services.", Pal.warn))
     }
     print("")
-    // One-shot: no cross-scan history, so each sparkline shows its single sample.
+    if app.securityMode {
+        for line in renderSecurityTable(nets, cols: termSize().cols, connSSID: conn) { print(line) }
+        print("")
+        for line in formatAuditReport(nets, connSSID: conn) { print(line) }
+        if app.verbose && !nets.isEmpty {
+            print("")
+            print(Ansi.bold(Ansi.fg256("Detailed signal breakdown", Pal.accent)))
+            for n in nets {
+                print("")
+                for line in formatNetworkDetail(n, connSSID: conn, link: link, securityMode: true) { print(line) }
+            }
+        }
+        return
+    }
+    // Normal mode: RF table + optional verbose RF breakdown + channel map + recommendations.
     for line in renderTable(nets, cols: termSize().cols, connSSID: conn, history: [:]) { print(line) }
+    if app.verbose && !nets.isEmpty {
+        print("")
+        print(Ansi.bold(Ansi.fg256("Detailed signal breakdown", Pal.accent)))
+        for n in nets {
+            print("")
+            for line in formatNetworkDetail(n, connSSID: conn, link: link, securityMode: false) { print(line) }
+        }
+    }
     print("")
     for line in renderGraph(nets, cols: termSize().cols) { print(line) }
     print("")
@@ -1076,6 +1432,7 @@ struct ScanFile: Codable {
     let error: String?
     let status: String?
     let conn: String?          // the helper's view of the connected SSID (see triggerScan)
+    let link: LinkInfo?        // active interface link telemetry from the helper
     let nets: [BSS]
 }
 
@@ -1142,14 +1499,14 @@ final class HelperClient: @unchecked Sendable {
 
     /// One scan via the persistent daemon. On the rare infra failure the daemon is
     /// torn down (see daemonScan), so the next call relaunches a fresh one.
-    func scan() -> (nets: [BSS], error: String?, status: String?, conn: String?) {
+    func scan() -> (nets: [BSS], error: String?, status: String?, conn: String?, link: LinkInfo?) {
         lock.lock(); defer { lock.unlock() }
         let bundle = appBundlePath()
         // Without a real .app the `open` relaunch can't reveal SSIDs — fail clearly.
         guard bundle.hasSuffix(".app") else {
-            return ([], "not running from a .app bundle — install with `make`; SSID scan needs the bundle's identity", nil, nil)
+            return ([], "not running from a .app bundle — install with `make`; SSID scan needs the bundle's identity", nil, nil, nil)
         }
-        return daemonScan(bundle: bundle) ?? ([], "scan helper restarting…", nil, nil)
+        return daemonScan(bundle: bundle) ?? ([], "scan helper restarting…", nil, nil, nil)
     }
 
     func shutdown() {
@@ -1178,7 +1535,7 @@ final class HelperClient: @unchecked Sendable {
     }
 
     /// nil ⇒ infra failure (caller falls back to a one-shot scan).
-    private func daemonScan(bundle: String) -> (nets: [BSS], error: String?, status: String?, conn: String?)? {
+    private func daemonScan(bundle: String) -> (nets: [BSS], error: String?, status: String?, conn: String?, link: LinkInfo?)? {
         guard ensureRunning(bundle: bundle) else { return nil }
         seq += 1
         let mySeq = seq
@@ -1191,7 +1548,7 @@ final class HelperClient: @unchecked Sendable {
                     if let data = FileManager.default.contents(atPath: dir + "scan-\(mySeq).json"),
                        let f = try? JSONDecoder().decode(ScanFile.self, from: data) {
                         try? FileManager.default.removeItem(atPath: dir + "scan-\(mySeq).json")
-                        return (f.nets, f.error, f.status, f.conn)
+                        return (f.nets, f.error, f.status, f.conn, f.link)
                     }
                     usleep(10_000)
                 }
@@ -1214,7 +1571,8 @@ final class HelperClient: @unchecked Sendable {
 
     private func startHelper(bundle: String) {
         try? FileManager.default.removeItem(atPath: dir)
-        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
         seq = 0
         beat()
         let p = Process()
@@ -1287,7 +1645,7 @@ final class ScanDaemon: NSObject, CLLocationManagerDelegate {
         if let reqSeq = readIntFile(dir + "req"), reqSeq > lastDone {
             let r = scanner.scan()
             let out = ScanFile(error: r.error, status: authStatus(),
-                               conn: scanner.currentSSID, nets: r.nets)
+                               conn: scanner.currentSSID, link: scanner.linkInfo(), nets: r.nets)
             if let data = try? JSONEncoder().encode(out) {
                 try? data.write(to: URL(fileURLWithPath: dir + "scan-\(reqSeq).json"), options: .atomic)
             }
@@ -1413,26 +1771,37 @@ let wifiscanVersion: String = {
 
 func printHelp() {
     print("""
-    wifiscan — WiFi survey & channel planner (macOS, CoreWLAN)
+    wifiscan — WiFi survey, channel planner & passive security auditor (macOS, CoreWLAN)
+
+    MODES:
+      Normal mode (default)      RF analysis, signal/SNR, channel map & cleanest channels
+      Security / Whitehat (-S)   Passive risk scoring, crypto/PMF/WPS checks & Evil Twin detection
+                                 (hidden networks are shown in both modes; press 'm' in TUI to switch)
 
     USAGE:
-      wifiscan                   interactive TUI (default)
-      wifiscan --once            one scan: table + channel map + recommendations
-      wifiscan --json            one scan as JSON on stdout
-      wifiscan --diag            print scan/permission diagnostics
+      wifiscan                   interactive TUI in Normal mode (default)
+      wifiscan --security        interactive TUI in Whitehat / Security mode  (also -S)
+      wifiscan --once            one scan: Normal table + channel map + recommendations
+      wifiscan --once --verbose  include full per-signal breakdown (IEs, RSN, MIMO, etc.)
+      wifiscan --audit           one scan: prioritized Security / Whitehat risk audit report
+      wifiscan --once -S         same as --audit (add -v for full per-signal detail cards)
+      wifiscan --json            one scan as JSON on stdout (add -S for risk scores & findings)
+      wifiscan --diag            print scan/permission/link diagnostics
       wifiscan --report <file>   aggregate a --log survey: cleanest channel by hour
       wifiscan --version         print the version  (also -V)
       wifiscan --help            show this help  (also -h)
 
     OPTIONS:
+      --security, -S             enable Whitehat / Security mode (TUI, --once, --json)
       --band 2.4|5|6|all         filter to one band (TUI initial filter / one-shot)
-      --sort power|snr|channel|name|band|width|security|load
+      --sort power|snr|channel|name|band|width|security|load|gen|sta|risk
+      --verbose, -v              print full per-network signal details in --once / --audit mode
       --exclude-ssid a[,b]       keep your own network(s) out of the recommendations
                                  (the connected SSID is always excluded)
       --log <file>               append every scan to a JSONL survey log
 
-    The modes (--once, --json, --diag, --report) are mutually exclusive.
-    --once and --json exit 3 (with a line on stderr) when the scan helper failed — not
+    The modes (--once, --audit, --json, --diag, --report) are mutually exclusive.
+    --once, --audit and --json exit 3 (with a line on stderr) when the scan helper failed — not
     running from the .app bundle, no Wi-Fi interface, helper timeout — so an empty result
     is distinguishable from a scan that never happened. Usage errors exit 2; a signal
     exits 128 + its number.
@@ -1440,10 +1809,11 @@ func printHelp() {
     Colour is automatic: on in a terminal, off when piped/redirected (or set NO_COLOR).
 
     TUI KEYS:
-      q / Esc / Ctrl-C quit · ? help · r rescan · g / Tab channel-map · a auto-refresh
-      p/s/c/n/w/e/l sort (press again to reverse) · b cycle band
-      1/2/6 filter band · 0 all bands · j/k (↑/↓) u/d (PgUp/PgDn) scroll · +/- refresh interval (5–60 s)
-      mouse: wheel scrolls · click a column header to sort
+      m switch Normal ↔ Security mode · Enter / i inspect signal (with findings in Security mode)
+      q / Esc / Ctrl-C quit · ? help · r rescan · g / Tab channel-map (Normal) · a auto-refresh
+      p/s/c/n/w/e/l/v/t/x sort (x = Risk; press again to reverse) · f risky-only filter (Security)
+      b cycle band · 1/2/6 filter band · 0 all bands · j/k (↑/↓) u/d (PgUp/PgDn) select · +/- interval (5–60 s)
+      mouse: wheel scrolls · click header to sort · click row to select/inspect
 
     FILES:
       ~/.config/wifiscan/config.json   last-used view settings (restored at startup)
@@ -1489,6 +1859,8 @@ func main() {
 
     let app = App()
     app.excludeSSIDs = opts.excludeSSIDs
+    app.verbose = opts.verbose
+    app.securityMode = opts.security
     if let v = opts.logPath {
         let p = (v as NSString).expandingTildeInPath
         guard canWriteSurveyLog(p) else {
@@ -1512,12 +1884,18 @@ func main() {
     let interactive = opts.mode == .tui
 
     // Restore last-used view settings, then let explicit flags override them. TUI
-    // only: --json/--once must be reproducible across machines (the README documents
+    // only: --json/--once/--audit must be reproducible across machines (the README documents
     // --json as strongest-first), so yesterday's keystroke in the TUI must not
     // reorder a script's output. --sort stays the way to change one-shot ordering.
     if interactive { loadPrefs(into: app) }
     if let b = opts.band { app.bandFilter = b }
-    if let k = opts.sort { app.sortKey = k; app.ascending = false }
+    if let k = opts.sort {
+        app.sortKey = k; app.ascending = false
+    } else if app.securityMode {
+        app.sortKey = .risk; app.ascending = false
+    } else if app.sortKey == .risk {
+        app.sortKey = .power; app.ascending = false
+    }
 
     // If launched without a terminal to draw to (Finder/Spotlight/Dock), reopen in
     // Terminal. One-shot/pipe modes are exempt — they run headless.
@@ -1529,7 +1907,7 @@ func main() {
     // With stdin redirected (`wifiscan < /dev/null`) raw mode can't be set, every read
     // returns EOF instantly, and the loop spins at 100% CPU with no key able to quit it.
     if interactive && isatty(STDIN_FILENO) == 0 {
-        FileHandle.standardError.write(Data("stdin is not a terminal — the TUI needs one; use --once or --json.\n".utf8))
+        FileHandle.standardError.write(Data("stdin is not a terminal — the TUI needs one; use --once, --audit or --json.\n".utf8))
         exit(1)
     }
 
@@ -1538,7 +1916,7 @@ func main() {
     switch opts.mode {
     case .diag: runDiag(app: app); return
     case .json: runOnce(app: app, json: true); return
-    case .once: runOnce(app: app, json: false); return
+    case .once, .audit: runOnce(app: app, json: false); return
     case .tui, .report, .help, .version: break
     }
 
